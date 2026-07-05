@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, openSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
@@ -97,6 +97,91 @@ export async function getRuntimeStatus(profile?: string): Promise<RuntimeStatus>
   return { profile: profileName, chromeRunning, cdpPort, pid, cdpReachable };
 }
 
+/**
+ * Run `fn` holding an exclusive per-profile launch lock so concurrent launches
+ * — two `start`s, or a `start` racing getBrowser's transparent auto-launch —
+ * serialize instead of both spawning and orphaning each other. The lock is an
+ * O_EXCL file recording the holder's PID; a lock held by a dead process is
+ * treated as stale and reclaimed. Cross-process safe (CLI and MCP server are
+ * separate processes). Exported for testing.
+ */
+export async function withLaunchLock<T>(profile: string, fn: () => Promise<T>, timeoutMs = 15000): Promise<T> {
+  const paths = getRuntimePaths(profile);
+  ensureRuntimeDirs(profile);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fd = openSync(paths.lockFile, 'wx');
+      writeFileSync(fd, String(process.pid), 'utf8');
+      closeSync(fd);
+      break;
+    } catch (openErr) {
+      if ((openErr as NodeJS.ErrnoException).code !== 'EEXIST') throw openErr;
+      // Lock exists — reclaim it if the holder is dead, otherwise wait.
+      let holderPid: number | null = null;
+      try {
+        const parsed = Number(readFileSync(paths.lockFile, 'utf8').trim());
+        if (Number.isInteger(parsed) && parsed > 0) holderPid = parsed;
+      } catch {
+        // Lock vanished between openSync and read; retry immediately.
+      }
+      if (holderPid !== null && !isPidAlive(holderPid)) {
+        try {
+          unlinkSync(paths.lockFile);
+        } catch {
+          // Another waiter reclaimed it first; retry.
+        }
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(
+          `Timed out acquiring launch lock for profile "${profile}" (held by pid ${holderPid ?? 'unknown'}).`
+        );
+      }
+      await sleep(200);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      unlinkSync(paths.lockFile);
+    } catch {
+      // Already removed (e.g. reclaimed as stale after a crash); nothing to do.
+    }
+  }
+}
+
+/**
+ * Best-effort: SIGKILL any Chromium still bound to `profileDir`'s user-data-dir.
+ * Called only once we've committed to a (re)launch because no reachable instance
+ * exists — so any process still holding the dir is a wedged/orphaned instance.
+ * Chromium refuses a second instance on the same user-data-dir, which is how a
+ * prior double-launch wedges; reaping clears it so the fresh launch succeeds.
+ * Uses pgrep; a no-op where pgrep is unavailable. Returns the PIDs it killed.
+ */
+function reapOrphanChromium(profileDir: string): number[] {
+  const killed: number[] = [];
+  try {
+    // Drop the leading dashes so pgrep doesn't parse the pattern as its own flag.
+    const result = spawnSync('pgrep', ['-f', `user-data-dir=${profileDir}`], { encoding: 'utf8' });
+    if (result.status !== 0 || !result.stdout) return killed;
+    for (const line of result.stdout.split('\n')) {
+      const pid = Number(line.trim());
+      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+      try {
+        process.kill(pid, 'SIGKILL');
+        killed.push(pid);
+      } catch {
+        // Already gone.
+      }
+    }
+  } catch {
+    // pgrep unavailable on this platform; skip the reap.
+  }
+  return killed;
+}
+
 export interface LaunchOptions {
   profile?: string;
   port?: number;
@@ -115,55 +200,74 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<{ profil
   ensureRuntimeDirs(profileName);
   const paths = getRuntimePaths(profileName);
 
-  const status = await getRuntimeStatus(profileName);
-  if (status.chromeRunning && status.cdpReachable && status.pid) {
-    return { profile: profileName, pid: status.pid, port: status.cdpPort ?? DEFAULT_CDP_PORT };
+  // Fast path: already reachable, so skip the lock entirely.
+  const preStatus = await getRuntimeStatus(profileName);
+  if (preStatus.chromeRunning && preStatus.cdpReachable && preStatus.pid) {
+    return { profile: profileName, pid: preStatus.pid, port: preStatus.cdpPort ?? DEFAULT_CDP_PORT };
   }
 
-  // Pick a port: explicit > previously-used > default if free > OS-assigned.
-  let port = opts.port ?? status.cdpPort ?? DEFAULT_CDP_PORT;
-  if (await probeCdp(port, 200)) {
-    // Port is in use by something else; let the OS pick.
-    port = await findFreePort();
-  }
+  return withLaunchLock(profileName, async () => {
+    // Re-check under the lock: a racing launcher may have finished while we waited.
+    const status = await getRuntimeStatus(profileName);
+    if (status.chromeRunning && status.cdpReachable && status.pid) {
+      return { profile: profileName, pid: status.pid, port: status.cdpPort ?? DEFAULT_CDP_PORT };
+    }
 
-  const chromiumExecutable = chromium.executablePath();
-  if (!chromiumExecutable) {
-    throw new Error("Playwright's bundled Chromium isn't installed. Run: npx playwright install chromium");
-  }
+    // Committed to launching: reap any wedged/orphaned Chromium still holding
+    // this profile's user-data-dir so the fresh instance doesn't collide with it.
+    const reaped = reapOrphanChromium(paths.profileDir);
+    if (reaped.length > 0) {
+      process.stderr.write(
+        `[ai-web-bridge] reaped orphaned Chromium pid(s) ${reaped.join(', ')} for profile "${profileName}"\n`
+      );
+      await sleep(300); // let the OS release the user-data-dir singleton lock
+    }
 
-  const launchArgs = [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${paths.profileDir}`,
-    '--no-default-browser-check',
-    '--no-first-run',
-    '--disable-features=ChromeWhatsNewUI,GlobalMediaControls'
-  ];
+    // Pick a port: explicit > previously-used > default if free > OS-assigned.
+    let port = opts.port ?? status.cdpPort ?? DEFAULT_CDP_PORT;
+    if (await probeCdp(port, 200)) {
+      // Port is in use by something else; let the OS pick.
+      port = await findFreePort();
+    }
 
-  const stdoutFd = openSync(`${paths.logsDir}/chrome.out.log`, 'a');
-  const stderrFd = openSync(`${paths.logsDir}/chrome.err.log`, 'a');
+    const chromiumExecutable = chromium.executablePath();
+    if (!chromiumExecutable) {
+      throw new Error("Playwright's bundled Chromium isn't installed. Run: npx playwright install chromium");
+    }
 
-  const child = spawn(chromiumExecutable, launchArgs, {
-    detached: opts.detached !== false,
-    stdio: ['ignore', stdoutFd, stderrFd]
+    const launchArgs = [
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${paths.profileDir}`,
+      '--no-default-browser-check',
+      '--no-first-run',
+      '--disable-features=ChromeWhatsNewUI,GlobalMediaControls'
+    ];
+
+    const stdoutFd = openSync(`${paths.logsDir}/chrome.out.log`, 'a');
+    const stderrFd = openSync(`${paths.logsDir}/chrome.err.log`, 'a');
+
+    const child = spawn(chromiumExecutable, launchArgs, {
+      detached: opts.detached !== false,
+      stdio: ['ignore', stdoutFd, stderrFd]
+    });
+    if (typeof child.pid !== 'number') {
+      throw new Error('Failed to spawn Chromium: no PID returned.');
+    }
+    child.unref();
+
+    writeFileSync(paths.pidFile, String(child.pid), 'utf8');
+    writeFileSync(paths.portFile, String(port), 'utf8');
+
+    // Wait up to 8s for the CDP port to come up.
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (await probeCdp(port, 250)) return { profile: profileName, pid: child.pid, port };
+      await sleep(150);
+    }
+    throw new Error(
+      `Chromium for profile "${profileName}" launched (pid ${child.pid}) but CDP port ${port} did not become reachable within 8s.`
+    );
   });
-  if (typeof child.pid !== 'number') {
-    throw new Error('Failed to spawn Chromium: no PID returned.');
-  }
-  child.unref();
-
-  writeFileSync(paths.pidFile, String(child.pid), 'utf8');
-  writeFileSync(paths.portFile, String(port), 'utf8');
-
-  // Wait up to 8s for the CDP port to come up.
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    if (await probeCdp(port, 250)) return { profile: profileName, pid: child.pid, port };
-    await sleep(150);
-  }
-  throw new Error(
-    `Chromium for profile "${profileName}" launched (pid ${child.pid}) but CDP port ${port} did not become reachable within 8s.`
-  );
 }
 
 /** Send SIGTERM to the named profile's recorded Chromium PID; no-op if not running. */
