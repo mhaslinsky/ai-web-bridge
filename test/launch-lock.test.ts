@@ -2,9 +2,9 @@ import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, utimesSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { withLaunchLock } from '../src/server/browser.js';
+import { withLaunchLock, buildReapPattern } from '../src/server/browser.js';
 import { getRuntimePaths } from '../src/server/runtime-paths.js';
 
 const PROFILE = 'default';
@@ -67,6 +67,23 @@ test('withLaunchLock: releases the lockfile even when fn throws', async () => {
   });
 });
 
+test('buildReapPattern: anchored match does not cross-match a prefix profile dir', () => {
+  const dir = '/Users/x/.ai-web-bridge/profile-default';
+  // pgrep -f matches against the full command line via ERE; JS RegExp is an
+  // adequate stand-in for this simple anchored pattern.
+  const pattern = new RegExp(buildReapPattern(dir));
+  const own = `--remote-debugging-port=9222 --user-data-dir=${dir} --no-first-run`;
+  const sibling = `--remote-debugging-port=9333 --user-data-dir=${dir}-2 --no-first-run`;
+  assert.ok(pattern.test(own), 'must match its own profile command line');
+  assert.ok(!pattern.test(sibling), 'must NOT match a longer sibling profile dir (default-2)');
+});
+
+test('buildReapPattern: escapes regex metacharacters in the path', () => {
+  // The literal ".ai-web-bridge" dot must not act as a regex wildcard.
+  const pattern = new RegExp(buildReapPattern('/Users/x/.ai-web-bridge/profile-p'));
+  assert.ok(!pattern.test('--user-data-dir=/Users/x/Xai-web-bridge/profile-p --foo'), 'dot must be literal');
+});
+
 test('withLaunchLock: reclaims a stale lock held by a dead PID', async () => {
   await withTempHome(async () => {
     const paths = getRuntimePaths(PROFILE);
@@ -84,6 +101,29 @@ test('withLaunchLock: reclaims a stale lock held by a dead PID', async () => {
       2000
     );
     assert.ok(ran, 'fn ran after reclaiming the stale lock');
+    assert.ok(!existsSync(paths.lockFile), 'lock released');
+  });
+});
+
+test('withLaunchLock: reclaims an empty lock left by a writer that died mid-create', async () => {
+  await withTempHome(async () => {
+    const paths = getRuntimePaths(PROFILE);
+    mkdirSync(paths.runtimeDir, { recursive: true });
+    // Empty lock (writer crashed between create and PID write), backdated well
+    // past EMPTY_LOCK_GRACE_MS so it's eligible for reclaim.
+    writeFileSync(paths.lockFile, '', 'utf8');
+    const longAgo = new Date(Date.now() - 60_000);
+    utimesSync(paths.lockFile, longAgo, longAgo);
+    let ran = false;
+    await withLaunchLock(
+      PROFILE,
+      async () => {
+        ran = true;
+        return true;
+      },
+      2000
+    );
+    assert.ok(ran, 'fn ran after reclaiming the stale empty lock');
     assert.ok(!existsSync(paths.lockFile), 'lock released');
   });
 });

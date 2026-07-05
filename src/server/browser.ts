@@ -1,7 +1,17 @@
-import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, unlinkSync } from 'node:fs';
+import { spawn, execFile } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync, openSync, closeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * A live holder writes its PID synchronously within microseconds of creating the
+ * lock, so an empty/unparseable lock still present after this grace window means
+ * the writer died mid-create — safe to reclaim without stealing a just-created lock.
+ */
+const EMPTY_LOCK_GRACE_MS = 2000;
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { DEFAULT_CDP_PORT, getRuntimePaths } from './runtime-paths.js';
 import { ensureInitialized, getActiveProfile, runLegacyMigration } from './profile-store.js';
@@ -111,25 +121,43 @@ export async function withLaunchLock<T>(profile: string, fn: () => Promise<T>, t
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
-      const fd = openSync(paths.lockFile, 'wx');
-      writeFileSync(fd, String(process.pid), 'utf8');
-      closeSync(fd);
+      // O_EXCL create + write in one call: no manual fd to leak if the write
+      // throws (ENOSPC/quota), unlike a separate openSync/closeSync pair.
+      writeFileSync(paths.lockFile, String(process.pid), { flag: 'wx' });
       break;
     } catch (openErr) {
       if ((openErr as NodeJS.ErrnoException).code !== 'EEXIST') throw openErr;
-      // Lock exists — reclaim it if the holder is dead, otherwise wait.
+      // Lock exists — reclaim it if the holder is gone, otherwise wait.
       let holderPid: number | null = null;
       try {
         const parsed = Number(readFileSync(paths.lockFile, 'utf8').trim());
         if (Number.isInteger(parsed) && parsed > 0) holderPid = parsed;
       } catch {
-        // Lock vanished between openSync and read; retry immediately.
+        // Lock vanished between the create attempt and read; retry immediately.
       }
-      if (holderPid !== null && !isPidAlive(holderPid)) {
+      // Reclaim eligibility: a dead recorded holder, OR an empty/unparseable lock
+      // that has outlived the write-grace window (its writer died mid-create).
+      let reclaim = false;
+      if (holderPid !== null) {
+        reclaim = !isPidAlive(holderPid);
+      } else {
         try {
-          unlinkSync(paths.lockFile);
+          reclaim = Date.now() - statSync(paths.lockFile).mtimeMs > EMPTY_LOCK_GRACE_MS;
         } catch {
-          // Another waiter reclaimed it first; retry.
+          // Vanished; retry acquisition.
+        }
+      }
+      if (reclaim) {
+        // Re-read immediately before unlinking and remove ONLY if the lock still
+        // holds the same dead PID (or is still empty). This closes the cross-process
+        // race where a racing reclaimer creates a fresh lock with its own live PID
+        // between our read and our unlink — we must not delete that live lock.
+        try {
+          const current = readFileSync(paths.lockFile, 'utf8').trim();
+          const sameHolder = holderPid !== null ? Number(current) === holderPid : current === '';
+          if (sameHolder) unlinkSync(paths.lockFile);
+        } catch {
+          // Vanished or unreadable — another waiter handled it; retry.
         }
         continue;
       }
@@ -160,24 +188,42 @@ export async function withLaunchLock<T>(profile: string, fn: () => Promise<T>, t
  * prior double-launch wedges; reaping clears it so the fresh launch succeeds.
  * Uses pgrep; a no-op where pgrep is unavailable. Returns the PIDs it killed.
  */
-function reapOrphanChromium(profileDir: string): number[] {
+/**
+ * Build the anchored `pgrep -f` pattern that matches ONLY this profile's
+ * Chromium. Anchoring (require whitespace — the next launch arg — or end-of-line
+ * right after the dir) stops a profile dir that is a PREFIX of another (e.g.
+ * profile-default vs profile-default-2, both valid names) from cross-matching.
+ * Regex metacharacters in the path are escaped so pgrep's ERE treats it literally.
+ * Exported for testing.
+ */
+export function buildReapPattern(profileDir: string): string {
+  const escapedDir = profileDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return `user-data-dir=${escapedDir}( |$)`;
+}
+
+async function reapOrphanChromium(profileDir: string): Promise<number[]> {
   const killed: number[] = [];
+  const pattern = buildReapPattern(profileDir);
+  let stdout = '';
   try {
-    // Drop the leading dashes so pgrep doesn't parse the pattern as its own flag.
-    const result = spawnSync('pgrep', ['-f', `user-data-dir=${profileDir}`], { encoding: 'utf8' });
-    if (result.status !== 0 || !result.stdout) return killed;
-    for (const line of result.stdout.split('\n')) {
-      const pid = Number(line.trim());
-      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
-      try {
-        process.kill(pid, 'SIGKILL');
-        killed.push(pid);
-      } catch {
-        // Already gone.
-      }
+    // Async execFile (not spawnSync) so the pgrep fork+wait doesn't block the
+    // event loop — this path is reachable from the MCP server via getBrowser.
+    ({ stdout } = await execFileAsync('pgrep', ['-f', pattern]));
+  } catch (pgrepErr) {
+    // pgrep exits 1 when nothing matches (normal) and ENOENT where it's absent;
+    // reject carries any partial stdout. No matches / unavailable → nothing to reap.
+    stdout = (pgrepErr as { stdout?: string }).stdout ?? '';
+    if (!stdout) return killed;
+  }
+  for (const line of stdout.split('\n')) {
+    const pid = Number(line.trim());
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    try {
+      process.kill(pid, 'SIGKILL');
+      killed.push(pid);
+    } catch {
+      // Already gone.
     }
-  } catch {
-    // pgrep unavailable on this platform; skip the reap.
   }
   return killed;
 }
@@ -215,7 +261,7 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<{ profil
 
     // Committed to launching: reap any wedged/orphaned Chromium still holding
     // this profile's user-data-dir so the fresh instance doesn't collide with it.
-    const reaped = reapOrphanChromium(paths.profileDir);
+    const reaped = await reapOrphanChromium(paths.profileDir);
     if (reaped.length > 0) {
       process.stderr.write(
         `[ai-web-bridge] reaped orphaned Chromium pid(s) ${reaped.join(', ')} for profile "${profileName}"\n`
@@ -254,6 +300,10 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<{ profil
       throw new Error('Failed to spawn Chromium: no PID returned.');
     }
     child.unref();
+    // spawn duplicated these into the child; close the parent's copies so each
+    // launch doesn't leak two descriptors in the long-lived MCP server process.
+    closeSync(stdoutFd);
+    closeSync(stderrFd);
 
     writeFileSync(paths.pidFile, String(child.pid), 'utf8');
     writeFileSync(paths.portFile, String(port), 'utf8');

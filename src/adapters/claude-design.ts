@@ -381,7 +381,7 @@ async function waitForGenerationComplete(context: ActionContext): Promise<Genera
       return false;
     });
 
-  debugLog('waitForGenerationComplete: Stop control hidden, generation done');
+  debugLog('waitForGenerationComplete: result', hidden ? 'completed' : 'timed_out');
   // Brief settle so the final render lands before the after-screenshot.
   await context.page.waitForTimeout(1000);
   return hidden ? 'completed' : 'timed_out';
