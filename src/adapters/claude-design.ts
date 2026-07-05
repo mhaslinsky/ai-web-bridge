@@ -23,6 +23,16 @@ import { captureSnapshot } from '../lib/snapshot.js';
 const DESIGN_HOME = 'https://claude.ai/design';
 const ALLOWED_ORIGINS = ['claude.ai'] as const;
 
+const DEBUG = process.env.AI_WEB_BRIDGE_DEBUG === '1' || process.env.AI_WEB_BRIDGE_DEV === '1';
+
+function debugLog(msg: string, data?: unknown): void {
+  if (!DEBUG) return;
+  const prefix = '[ai-web-bridge:debug]';
+  process.stderr.write(
+    data !== undefined ? `${prefix} ${msg} ${JSON.stringify(data)}\n` : `${prefix} ${msg}\n`
+  );
+}
+
 /** Trace a navigation so we can see exactly which goto reloaded the page mid-generation. */
 function logNav(site: string, from: string, to: string): void {
   process.stderr.write(`[ai-web-bridge] nav(${site}): ${from} -> ${to}\n`);
@@ -35,9 +45,13 @@ function logNav(site: string, from: string, to: string): void {
  */
 async function ensureOnDesignHome(context: ActionContext): Promise<void> {
   const currentUrl = context.page.url();
+  debugLog('ensureOnDesignHome: current', currentUrl);
   if (currentUrl !== DESIGN_HOME && currentUrl !== `${DESIGN_HOME}/`) {
     logNav('ensureOnDesignHome', currentUrl, DESIGN_HOME);
     await context.page.goto(DESIGN_HOME, { waitUntil: 'domcontentloaded' });
+    debugLog('ensureOnDesignHome: navigated to design home');
+  } else {
+    debugLog('ensureOnDesignHome: already on design home');
   }
 }
 
@@ -51,7 +65,9 @@ interface DesignEntry {
 async function readSidebar(context: ActionContext): Promise<DesignEntry[]> {
   await ensureOnDesignHome(context);
   // TODO(verify): the sidebar list may lazy-load; wait briefly for stability.
+  debugLog('readSidebar: waiting for networkidle');
   await context.page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => undefined);
+  debugLog('readSidebar: networkidle settled, extracting anchors');
 
   // Heuristic: anchors pointing at design URLs. Inside each anchor, the title
   // and metadata may be siblings — innerText concatenates them. Strategy:
@@ -103,6 +119,7 @@ async function readSidebar(context: ActionContext): Promise<DesignEntry[]> {
     return results.filter((entry) => (seenUrls.has(entry.url) ? false : (seenUrls.add(entry.url), true)));
   });
 
+  debugLog('readSidebar: found entries', entries.length);
   return entries;
 }
 
@@ -335,6 +352,7 @@ async function waitForGenerationComplete(context: ActionContext): Promise<Genera
   // the unobserved fallback.
   const stopControl = context.page.getByRole('button', { name: /stop|cancel|abort/i });
 
+  debugLog('waitForGenerationComplete: waiting for Stop control (10s)');
   const started = await stopControl
     .first()
     .waitFor({ state: 'visible', timeout: 10000 })
@@ -344,11 +362,13 @@ async function waitForGenerationComplete(context: ActionContext): Promise<Genera
   if (!started) {
     // No streaming control seen — either it finished instantly or the selector
     // is stale. Settle on the network and bail; don't reload to "check".
+    debugLog('waitForGenerationComplete: Stop control never appeared, falling back to networkidle');
     await context.page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
     process.stderr.write('[ai-web-bridge] generation: no Stop control observed; used networkidle fallback\n');
     return 'unobserved';
   }
 
+  debugLog('waitForGenerationComplete: Stop control visible — generation in progress, waiting up to 180s');
   // Generation is streaming. Wait for the Stop control to detach/hide. Long
   // timeout — a full canvas regeneration can take well over a minute. If it never
   // hides, report 'timed_out' rather than claiming success.
@@ -361,6 +381,7 @@ async function waitForGenerationComplete(context: ActionContext): Promise<Genera
       return false;
     });
 
+  debugLog('waitForGenerationComplete: Stop control hidden, generation done');
   // Brief settle so the final render lands before the after-screenshot.
   await context.page.waitForTimeout(1000);
   return hidden ? 'completed' : 'timed_out';
@@ -383,6 +404,7 @@ async function resolveChatInput(context: ActionContext) {
   const COMPOSER_PLACEHOLDER =
     /describe what you want to create|describe your changes|reply to claude|ask claude|message claude|make (a )?change|tell claude|what would you like|how can claude/i;
 
+  debugLog('resolveChatInput: looking for composer on', page.url());
   // Match either a <textarea>/<input> (placeholder attribute) or a
   // contenteditable rich-text composer (ProseMirror/Tiptap/Slate). Those
   // editors don't carry a `placeholder` attribute — getByPlaceholder misses
@@ -399,8 +421,12 @@ async function resolveChatInput(context: ActionContext) {
     .waitFor({ state: 'visible', timeout: 10000 })
     .then(() => true)
     .catch(() => false);
-  if (visible) return candidate;
+  if (visible) {
+    debugLog('resolveChatInput: composer found');
+    return candidate;
+  }
 
+  debugLog('resolveChatInput: composer not found, collecting diagnostics');
   const placeholders = await context.page.evaluate(() => {
     const els = Array.from(
       document.querySelectorAll('textarea, input, [contenteditable="true"]')
@@ -425,7 +451,9 @@ async function resolveChatInput(context: ActionContext) {
 
 /** Type `instruction` into the canvas chat input and submit via Cmd/Ctrl+Enter. Resolves once generation finishes. */
 async function sendCanvasChatInstruction(context: ActionContext, instruction: string): Promise<GenerationStatus> {
+  debugLog('sendCanvasChatInstruction: resolving composer');
   const chatInput = await resolveChatInput(context);
+  debugLog('sendCanvasChatInstruction: filling instruction', { chars: instruction.length });
   await chatInput.fill(instruction, { timeout: 5000 });
 
   // Submit. Claude Design uses Cmd+Enter (macOS) / Ctrl+Enter (Win/Linux) to
@@ -433,7 +461,9 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
   // and use the platform-appropriate modifier.
   await chatInput.focus();
   const isMac = process.platform === 'darwin';
-  await context.page.keyboard.press(isMac ? 'Meta+Enter' : 'Control+Enter');
+  const submitKey = isMac ? 'Meta+Enter' : 'Control+Enter';
+  debugLog('sendCanvasChatInstruction: pressing submit key', submitKey);
+  await context.page.keyboard.press(submitKey);
 
   // Verify the input was cleared (the typical signal that the send took).
   // If it didn't, fall back to clicking any visible Send button near the input.
@@ -445,7 +475,9 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
         : (element.textContent ?? '') === ''
     )
     .catch(() => false);
+  debugLog('sendCanvasChatInstruction: input cleared after submit?', inputCleared);
   if (!inputCleared) {
+    debugLog('sendCanvasChatInstruction: falling back to Send button click');
     const sendButton = context.page.locator('button', { hasText: /^\s*Send\s*$/ }).first();
     await sendButton.click({ timeout: 2000 }).catch(() => undefined);
   }
@@ -453,12 +485,82 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
   // Wait for the response to finish here, in-call. This is the load-bearing
   // change: the caller no longer needs to re-navigate to verify, so the page
   // never reloads out from under an in-progress generation.
+  debugLog('sendCanvasChatInstruction: waiting for generation to complete');
   return waitForGenerationComplete(context);
 }
 
+const inspect_canvas: ActionDef<{ include_buttons: boolean }> = {
+  description:
+    'Debug: snapshot current canvas state — URL, visible composer placeholders, and design system component/token info. Call to verify what state the browser is in, or to discover what design system assets are available before composing an instruction.',
+  params: z.object({ include_buttons: z.boolean().default(false) }).strict(),
+  risk_level: 'read',
+  mutates_state: false,
+  writes_files: false,
+  requires_confirmation: false,
+  run: async (context, { include_buttons }) => {
+    const url = context.page.url();
+    debugLog('inspect_canvas: url', url);
+
+    const placeholders = await context.page.evaluate(() => {
+      const els = Array.from(
+        document.querySelectorAll('textarea, input, [contenteditable="true"]')
+      ) as HTMLElement[];
+      return els
+        .map(
+          (el) =>
+            el.getAttribute('placeholder') ??
+            el.getAttribute('aria-placeholder') ??
+            el.getAttribute('aria-label') ??
+            el.getAttribute('data-placeholder') ??
+            ''
+        )
+        .filter(Boolean);
+    });
+
+    // Heuristic: surface design system panel text and component names.
+    // TODO(verify): update these selectors once a canvas with an uploaded design system is observed.
+    const designSystemInfo = await context.page.evaluate(() => {
+      const dsPanel =
+        document.querySelector('[aria-label*="design system" i]') ??
+        document.querySelector('[aria-label*="component" i]') ??
+        document.querySelector('[data-testid*="design-system"]');
+      const componentEls = Array.from(
+        document.querySelectorAll('[data-component-name], [data-testid*="component-item"]')
+      );
+      return {
+        designSystemPanelFound: !!dsPanel,
+        designSystemPanelText: dsPanel ? (dsPanel as HTMLElement).innerText?.slice(0, 800).trim() : null,
+        componentCount: componentEls.length,
+        componentNames: componentEls
+          .slice(0, 30)
+          .map((el) => (el as HTMLElement).getAttribute('data-component-name') ?? el.textContent?.trim() ?? '')
+          .filter(Boolean)
+      };
+    });
+
+    const result: Record<string, unknown> = { url, inputPlaceholders: placeholders, designSystemInfo };
+
+    if (include_buttons) {
+      const buttons = await context.page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll('button')).slice(0, 40);
+        return btns
+          .map((b) => ({
+            text: b.textContent?.trim(),
+            ariaLabel: b.getAttribute('aria-label')
+          }))
+          .filter((b) => b.text || b.ariaLabel);
+      });
+      result.buttons = buttons;
+    }
+
+    debugLog('inspect_canvas: result', result);
+    return result;
+  }
+};
+
 const tell_canvas_chat: ActionDef<{ name: string; instruction: string }> = {
   description:
-    "Issue a natural-language instruction to Claude Design's in-canvas chat. MODIFIES the named canvas in place — there is no automatic duplicate; make your own copy first if you need to preserve the original. Returns the canvas URL plus before/after screenshots so the caller can verify the result.",
+    "Issue a natural-language instruction to Claude Design's in-canvas chat. MODIFIES the named canvas in place — there is no automatic duplicate; make your own copy first if you need to preserve the original. If the canvas has an uploaded design system, reference specific component names, tokens, and style names from it explicitly in the instruction (e.g. 'use the Button/Primary component', 'apply the brand-color token', 'match the Typography/Heading-1 style'). Returns the canvas URL plus before/after screenshots so the caller can verify the result.",
   params: z
     .object({
       name: z.string().min(1),
@@ -532,6 +634,7 @@ export const adapter: AdapterDef = {
     screenshot,
     export_design,
     summarize_design,
+    inspect_canvas,
     tell_canvas_chat
   }
 };
