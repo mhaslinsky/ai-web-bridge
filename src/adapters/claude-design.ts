@@ -456,6 +456,157 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
   return waitForGenerationComplete(context);
 }
 
+/**
+ * Reach a fresh, blank new-canvas composer. The autonomous loop needs a NEW
+ * canvas, never an accidental edit of whatever canvas the page is showing — so
+ * we REQUIRE an explicit "New design" entry point and throw (listing the
+ * candidate controls) rather than silently falling through to an existing
+ * canvas's composer, which sendCanvasChatInstruction would then mutate in place.
+ * TODO(verify): confirm the New-design control's accessible name on the live UI
+ * and tighten NEW_CANVAS_CONTROL.
+ */
+async function startNewCanvas(context: ActionContext): Promise<void> {
+  await ensureOnDesignHome(context);
+  const NEW_CANVAS_CONTROL = /new design|new canvas|create design|create a design|start (a )?new|new project/i;
+  const control = context.page
+    .getByRole('button', { name: NEW_CANVAS_CONTROL })
+    .or(context.page.getByRole('link', { name: NEW_CANVAS_CONTROL }))
+    .first();
+  const clicked = await control
+    .click({ timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!clicked) {
+    const controls = await context.page.evaluate(() =>
+      Array.from(document.querySelectorAll('button, a[role="button"], a'))
+        .map((element) => (element.getAttribute('aria-label') ?? element.textContent ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 40)
+    );
+    throw new Error(
+      `Could not find a "New design" control on ${DESIGN_HOME}. Candidate controls: ` +
+        `${controls.length ? controls.map((label) => `"${label}"`).join(', ') : '(none)'}. ` +
+        `Add its accessible name to NEW_CANVAS_CONTROL in claude-design.ts.`
+    );
+  }
+  await context.page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
+}
+
+/**
+ * Choose the named design system for the new canvas via Claude Design's
+ * design-system / style picker. Opens the picker, then clicks the option whose
+ * accessible name matches `name`; self-diagnoses (lists the options actually
+ * offered) when the trigger or the option isn't found. TODO(verify): confirm the
+ * picker trigger and option roles against the live UI.
+ */
+async function selectDesignSystem(context: ActionContext, name: string): Promise<void> {
+  const page = context.page;
+  const PICKER_TRIGGER = /design system|component library|style|library|theme/i;
+  const opened = await page
+    .getByRole('button', { name: PICKER_TRIGGER })
+    .first()
+    .click({ timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!opened) {
+    throw new Error(
+      `Could not open the design-system picker (looked for a control named like ` +
+        `/design system|component library|style|library|theme/). ` +
+        `Add its accessible name to PICKER_TRIGGER in claude-design.ts.`
+    );
+  }
+  const option = page
+    .getByRole('option', { name })
+    .or(page.getByRole('menuitem', { name }))
+    .or(page.getByRole('button', { name }))
+    .first();
+  const picked = await option
+    .click({ timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!picked) {
+    const options = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[role="option"], [role="menuitem"]'))
+        .map((element) => (element.textContent ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 40)
+    );
+    throw new Error(
+      `Design system "${name}" not found in the picker. Available: ` +
+        `${options.length ? options.map((label) => `"${label}"`).join(', ') : '(none listed)'}.`
+    );
+  }
+}
+
+const create_canvas: ActionDef<{ instruction: string; design_system?: string }> = {
+  description:
+    'Create a NEW Claude Design canvas and generate the first design in it from `instruction`. Optionally pass `design_system` to pick a design system before generating. Returns the new canvas name/url and generation status. Use tell_canvas_chat for follow-up edits to an EXISTING canvas.',
+  params: z
+    .object({
+      instruction: z.string().min(1).max(2000),
+      design_system: z.string().min(1).optional()
+    })
+    .strict(),
+  risk_level: 'mutation',
+  mutates_state: true,
+  writes_files: false,
+  // Non-destructive unlike tell_canvas_chat (creates a fresh canvas rather than
+  // overwriting an existing one), and the autonomous loop drives it unattended.
+  requires_confirmation: false,
+  run: async (context, { instruction, design_system }) => {
+    const verbCheck = checkInstruction(instruction);
+    if (!verbCheck.ok) {
+      throw new Error(
+        `Refused: ${verbCheck.reason}. To proceed, run the action manually in the automation browser.`
+      );
+    }
+
+    // Snapshot existing canvas URLs BEFORE creating, so we can confirm the URL we
+    // end on is genuinely new (not an accidental edit of an existing canvas).
+    const beforeUrls = new Set((await readSidebar(context)).map((entry) => entry.url));
+
+    await startNewCanvas(context);
+    if (design_system) await selectDesignSystem(context, design_system);
+
+    const generationStatus = await sendCanvasChatInstruction(context, instruction);
+
+    // Resolve the new canvas from the CURRENT page only — do NOT call readSidebar
+    // here: it navigates to the design home and would abort an in-flight/just-
+    // finished generation. The post-generation URL is the new canvas.
+    const url = context.page.url();
+    const name = await context.page
+      .evaluate(() => {
+        const heading = document.querySelector('[role="heading"], h1, h2');
+        return (heading?.textContent ?? document.title ?? '').trim();
+      })
+      .catch(() => '');
+    const createdNew = !beforeUrls.has(url);
+
+    const statusNote: Record<GenerationStatus, string> = {
+      completed: 'Generation finished on the new canvas (url).',
+      timed_out:
+        'Generation did NOT finish within 180s (Stop control still visible) — screenshot/summarize_design the url later (with NO name) to see the final result.',
+      unobserved:
+        'Generation could not be confirmed (no Stop control observed) — verify by screenshotting the url (with NO name).'
+    };
+
+    return {
+      created: { name: name || '(untitled)', url, last_modified: null },
+      created_new: createdNew,
+      generation_status: generationStatus,
+      generation_completed: generationStatus === 'completed',
+      design_system: design_system ?? null,
+      instruction,
+      note:
+        (createdNew
+          ? 'A new canvas was created at url. '
+          : 'WARNING: the resulting url already existed before this call — the "New design" control may not have started a fresh canvas, so an EXISTING canvas may have been modified. Verify before relying on this. ') +
+        `${statusNote[generationStatus]} ` +
+        'Do NOT re-open or re-navigate to check progress — that reloads the page and aborts generation. Use screenshot/summarize_design with NO name to inspect the current canvas.'
+    };
+  }
+};
+
 const tell_canvas_chat: ActionDef<{ name: string; instruction: string }> = {
   description:
     "Issue a natural-language instruction to Claude Design's in-canvas chat. MODIFIES the named canvas in place — there is no automatic duplicate; make your own copy first if you need to preserve the original. Returns the canvas URL plus before/after screenshots so the caller can verify the result.",
@@ -532,6 +683,7 @@ export const adapter: AdapterDef = {
     screenshot,
     export_design,
     summarize_design,
+    create_canvas,
     tell_canvas_chat
   }
 };
