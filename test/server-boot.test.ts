@@ -105,7 +105,7 @@ test('server in dev mode registers web_eval as a third tool', async () => {
   }
 });
 
-test('web_list_adapters returns the claude-design adapter with all six actions', async () => {
+test('web_list_adapters returns the claude-design adapter with all seven actions', async () => {
   const { child, client } = await startServer();
   try {
     const res = await client.request('tools/call', {
@@ -121,12 +121,18 @@ test('web_list_adapters returns the claude-design adapter with all six actions',
     const actionNames = adapter.actions.map((a) => a.name).sort();
     assert.deepEqual(actionNames, [
       'export_design',
+      'inspect_canvas',
       'list_designs',
       'open_design',
       'screenshot',
       'summarize_design',
       'tell_canvas_chat'
     ]);
+
+    // inspect_canvas is a read-only debug probe: no mutation, no confirmation.
+    const inspect = adapter.actions.find((a) => a.name === 'inspect_canvas')!;
+    assert.equal(inspect.risk_level, 'read');
+    assert.equal(inspect.mutates_state, false);
 
     // Risk metadata: tell_canvas_chat must be flagged as a mutation.
     const tcc = adapter.actions.find((a) => a.name === 'tell_canvas_chat')!;
