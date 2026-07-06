@@ -12,6 +12,7 @@
  */
 
 import { z } from 'zod';
+import type { Locator } from 'playwright';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { AdapterDef, ActionContext, ActionDef } from '../server/adapter-types.js';
@@ -523,15 +524,18 @@ async function selectDesignSystem(context: ActionContext, name: string): Promise
         `Add its accessible name to PICKER_TRIGGER_SPECIFIC in claude-design.ts.`
     );
   }
-  const option = page
-    .getByRole('option', { name })
-    .or(page.getByRole('menuitem', { name }))
-    .or(page.getByRole('button', { name }))
-    .first();
-  const picked = await option
-    .click({ timeout: 5000 })
-    .then(() => true)
-    .catch(() => false);
+  // Tiered so DOM order can't let a stray button win over a real menu option:
+  // prefer proper option/menuitem roles, and only fall back to a plain button
+  // (some pickers render options as buttons) if neither role is present.
+  const clickOption = async (locator: Locator): Promise<boolean> =>
+    locator
+      .first()
+      .click({ timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+  const picked =
+    (await clickOption(page.getByRole('option', { name }).or(page.getByRole('menuitem', { name })))) ||
+    (await clickOption(page.getByRole('button', { name })));
   if (!picked) {
     const options = await page.evaluate(() =>
       Array.from(document.querySelectorAll('[role="option"], [role="menuitem"]'))
