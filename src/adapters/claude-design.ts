@@ -12,7 +12,6 @@
  */
 
 import { z } from 'zod';
-import type { Locator } from 'playwright';
 import { mkdir } from 'node:fs/promises';
 import { existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -25,6 +24,16 @@ import { captureSnapshot } from '../lib/snapshot.js';
 
 const DESIGN_HOME = 'https://claude.ai/design';
 const ALLOWED_ORIGINS = ['claude.ai'] as const;
+
+/**
+ * Accessible-name patterns for the "start a new canvas" entry point on
+ * claude.ai/design. The live UI has renamed this control before (it currently
+ * reads "…or start a blank project"), so keep this a forgiving union and extend
+ * it when startNewCanvas's self-diagnosing error surfaces a new label.
+ * Exported for testing.
+ */
+export const NEW_CANVAS_CONTROL =
+  /new design|new canvas|create design|create a design|start (a )?new|new project|blank project/i;
 
 const DEBUG = process.env.AI_WEB_BRIDGE_DEBUG === '1' || process.env.AI_WEB_BRIDGE_DEV === '1';
 
@@ -503,7 +512,6 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
  */
 async function startNewCanvas(context: ActionContext): Promise<void> {
   await ensureOnDesignHome(context);
-  const NEW_CANVAS_CONTROL = /new design|new canvas|create design|create a design|start (a )?new|new project/i;
   const control = context.page
     .getByRole('button', { name: NEW_CANVAS_CONTROL })
     .or(context.page.getByRole('link', { name: NEW_CANVAS_CONTROL }))
@@ -528,61 +536,81 @@ async function startNewCanvas(context: ActionContext): Promise<void> {
   await context.page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
 }
 
+/** Accessible name of the design-system picker trigger (verified live: a button whose aria-label is "Choose design systems"; its text shows the current selection). Exported for testing. */
+export const DS_PICKER_TRIGGER = /choose design systems?/i;
+
 /**
- * Choose the named design system for the new canvas via Claude Design's
- * design-system / style picker. Opens the picker, then clicks the option whose
- * accessible name matches `name`; self-diagnoses (lists the options actually
- * offered) when the trigger or the option isn't found. TODO(verify): confirm the
- * picker trigger and option roles against the live UI.
+ * Choose the named design system for the new canvas. Verified against the live
+ * claude.ai/design UI: the trigger is a button aria-labelled "Choose design
+ * systems" (its text is the currently-selected DS); clicking it opens a
+ * MULTI-SELECT role="dialog" whose rows are plain <button>s whose text starts
+ * with the DS name (followed by fonts/badges), and a "Done" button commits and
+ * closes the dialog. So this: (1) no-ops if the requested DS is already the
+ * trigger's current value (avoids toggling it OFF), (2) opens the dialog,
+ * (3) clicks the row button whose accessible name contains `name`, scoped to the
+ * dialog, (4) clicks "Done". Self-diagnoses (lists the dialog's rows) if the row
+ * isn't found. TODO(verify): only one DS ("Cairn UI") was present when mapped;
+ * confirm multi-DS row/selected-state behavior when a second DS exists.
  */
 async function selectDesignSystem(context: ActionContext, name: string): Promise<void> {
   const page = context.page;
-  // Tiered so a bare single word can't hijack the click: try specific multi-word
-  // phrases first, and only fall back to single words ("style"/"library"/"theme")
-  // if no specific control exists — otherwise an unrelated "Style" or "Library"
-  // button on the page could be clicked before the real design-system picker
-  // (same reasoning as COMPOSER_PLACEHOLDER's multi-word phrases).
-  const PICKER_TRIGGER_SPECIFIC = /design system|component library|design library/i;
-  const PICKER_TRIGGER_FALLBACK = /\b(style|library|theme)\b/i;
-  const openWith = async (name_pattern: RegExp): Promise<boolean> =>
-    page
-      .getByRole('button', { name: name_pattern })
-      .first()
-      .click({ timeout: 5000 })
-      .then(() => true)
-      .catch(() => false);
-  const opened = (await openWith(PICKER_TRIGGER_SPECIFIC)) || (await openWith(PICKER_TRIGGER_FALLBACK));
-  if (!opened) {
+  const trigger = page.getByRole('button', { name: DS_PICKER_TRIGGER }).first();
+  const triggerVisible = await trigger
+    .waitFor({ state: 'visible', timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!triggerVisible) {
     throw new Error(
-      `Could not open the design-system picker (looked for a control named like ` +
-        `/design system|component library/, then /style|library|theme/). ` +
-        `Add its accessible name to PICKER_TRIGGER_SPECIFIC in claude-design.ts.`
+      `Could not find the design-system picker trigger (a button named like /choose design systems/). ` +
+        `Update DS_PICKER_TRIGGER in claude-design.ts.`
     );
   }
-  // Tiered so DOM order can't let a stray button win over a real menu option:
-  // prefer proper option/menuitem roles, and only fall back to a plain button
-  // (some pickers render options as buttons) if neither role is present.
-  const clickOption = async (locator: Locator): Promise<boolean> =>
-    locator
-      .first()
-      .click({ timeout: 5000 })
-      .then(() => true)
-      .catch(() => false);
-  const picked =
-    (await clickOption(page.getByRole('option', { name }).or(page.getByRole('menuitem', { name })))) ||
-    (await clickOption(page.getByRole('button', { name })));
+
+  // Idempotent: the trigger's text is the current selection. If it already shows
+  // the requested DS, don't open+toggle (which in a multi-select would clear it).
+  // Match on whole comma/newline-separated tokens, NOT a raw substring — otherwise
+  // a current value like "Cairn UI Extended" would falsely satisfy a request for
+  // "Cairn UI" and skip selecting the right one.
+  const currentValue = (await trigger.textContent().catch(() => '')) ?? '';
+  const target = name.trim().toLowerCase();
+  const alreadySelected = currentValue
+    .split(/[,\n]/)
+    .some((token) => token.trim().toLowerCase() === target);
+  if (alreadySelected) return;
+
+  await trigger.click({ timeout: 5000 });
+  const dialog = page.getByRole('dialog').first();
+  await dialog.waitFor({ state: 'visible', timeout: 5000 }).catch(() => undefined);
+
+  // Rows are plain buttons inside the dialog whose name contains the DS name.
+  // Scope to the dialog so token/component buttons elsewhere can't match.
+  const row = dialog.getByRole('button', { name }).first();
+  const picked = await row
+    .click({ timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
   if (!picked) {
-    const options = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('[role="option"], [role="menuitem"]'))
-        .map((element) => (element.textContent ?? '').trim())
-        .filter(Boolean)
-        .slice(0, 40)
-    );
+    const rows = await dialog
+      .getByRole('button')
+      .allInnerTexts()
+      .catch(() => [] as string[]);
+    // Drop the dialog's own controls; what's left are the selectable DS rows.
+    const candidates = rows
+      .map((label) => label.replace(/\s+/g, ' ').trim())
+      .filter((label) => label && !/^(select multiple|clear selection|done)$/i.test(label));
     throw new Error(
       `Design system "${name}" not found in the picker. Available: ` +
-        `${options.length ? options.map((label) => `"${label}"`).join(', ') : '(none listed)'}.`
+        `${candidates.length ? candidates.map((label) => `"${label}"`).join(', ') : '(none listed)'}.`
     );
   }
+
+  // Multi-select dialog: commit + close so the composer is interactable next.
+  // Scoped to the dialog (like the row) so a stray "Done" elsewhere can't win.
+  await dialog
+    .getByRole('button', { name: /^done$/i })
+    .first()
+    .click({ timeout: 5000 })
+    .catch(() => undefined);
 }
 
 interface CreatedCanvasRecord {
