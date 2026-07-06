@@ -501,18 +501,26 @@ async function startNewCanvas(context: ActionContext): Promise<void> {
  */
 async function selectDesignSystem(context: ActionContext, name: string): Promise<void> {
   const page = context.page;
-  const PICKER_TRIGGER = /design system|component library|style|library|theme/i;
-  const opened = await page
-    .getByRole('button', { name: PICKER_TRIGGER })
-    .first()
-    .click({ timeout: 5000 })
-    .then(() => true)
-    .catch(() => false);
+  // Tiered so a bare single word can't hijack the click: try specific multi-word
+  // phrases first, and only fall back to single words ("style"/"library"/"theme")
+  // if no specific control exists — otherwise an unrelated "Style" or "Library"
+  // button on the page could be clicked before the real design-system picker
+  // (same reasoning as COMPOSER_PLACEHOLDER's multi-word phrases).
+  const PICKER_TRIGGER_SPECIFIC = /design system|component library|design library/i;
+  const PICKER_TRIGGER_FALLBACK = /\b(style|library|theme)\b/i;
+  const openWith = async (name_pattern: RegExp): Promise<boolean> =>
+    page
+      .getByRole('button', { name: name_pattern })
+      .first()
+      .click({ timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+  const opened = (await openWith(PICKER_TRIGGER_SPECIFIC)) || (await openWith(PICKER_TRIGGER_FALLBACK));
   if (!opened) {
     throw new Error(
       `Could not open the design-system picker (looked for a control named like ` +
-        `/design system|component library|style|library|theme/). ` +
-        `Add its accessible name to PICKER_TRIGGER in claude-design.ts.`
+        `/design system|component library/, then /style|library|theme/). ` +
+        `Add its accessible name to PICKER_TRIGGER_SPECIFIC in claude-design.ts.`
     );
   }
   const option = page
