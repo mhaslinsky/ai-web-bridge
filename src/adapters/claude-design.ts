@@ -340,63 +340,68 @@ const summarize_design: ActionDef<{ name?: string; max_chars: number }> = {
 /**
  * Block until Claude Design finishes generating its response, so callers don't
  * have to poll by re-navigating (which reloads the page and aborts the stream —
- * the original failure mode). Heuristic, marked TODO(verify): while generating,
- * Claude Design swaps the Send control for a "Stop" button. We wait for that
- * Stop signal to appear (generation started → spinner is up), then wait for it
- * to disappear (generation done). If the Stop signal never appears we fall back
- * to a network-quiet wait so the function still returns on older/changed UIs.
+ * the original failure mode).
+ *
+ * Signal (verified live 2026-07 via web_eval, for BOTH new-canvas generation and
+ * in-place edits): while Claude Design is generating, the composer's "Send"
+ * button is REMOVED from the DOM; it reappears (disabled, since the composer is
+ * now empty) once generation finishes. So we watch the Send button: gone →
+ * generation running; back → done. This replaced a stale "Stop button" heuristic
+ * whose control no longer exists on the current UI (it silently returned
+ * 'unobserved' every time). Rejected alternatives: the `?file=` URL param appears
+ * mid-stream (not at completion), and the "Designing…/Created …" chat entries are
+ * sticky history, so neither marks "done".
  *
  * Returns a status distinguishing the three outcomes — callers must not treat
  * them all as success:
- *   'completed'  — Stop control appeared then disappeared within the window.
- *   'timed_out'  — Stop control appeared but was still visible after 180s; the
+ *   'completed'  — Send disappeared (generation started) then reappeared (done).
+ *   'timed_out'  — Send disappeared but had not reappeared after 180s; the
  *                  after-screenshot likely captures a partial/in-progress render.
- *   'unobserved' — no Stop control ever appeared (finished instantly, or the
- *                  control's accessible name differs from what we match). We
- *                  fell back to a network-quiet wait and cannot confirm.
+ *   'unobserved' — Send never disappeared (finished instantly, or the composer's
+ *                  submit control changed). We fell back to a network-quiet wait
+ *                  and cannot confirm.
  */
 type GenerationStatus = 'completed' | 'timed_out' | 'unobserved';
 
 async function waitForGenerationComplete(context: ActionContext): Promise<GenerationStatus> {
-  // TODO(verify): confirm the streaming control's accessible name against a real
-  // canvas; tune this locator if Claude Design labels it differently. Match the
-  // common abort labels so a "Cancel"/"Abort" rename doesn't silently degrade to
-  // the unobserved fallback.
-  const stopControl = context.page.getByRole('button', { name: /stop|cancel|abort/i });
+  // Word-boundary (NOT anchored ^send$): the button's computed accessible name
+  // carries extra whitespace / an icon, so /^send$/i matched ZERO elements — which
+  // made waitFor({hidden}) resolve instantly on nothing and waitFor({visible}) hang
+  // the full timeout. /\bsend\b/i matches the real composer Send button (verified
+  // the only send-ish button on the canvas).
+  const sendButton = context.page.getByRole('button', { name: /\bsend\b/i }).first();
 
-  debugLog('waitForGenerationComplete: waiting for Stop control (10s)');
-  const started = await stopControl
-    .first()
-    .waitFor({ state: 'visible', timeout: 10000 })
+  debugLog('waitForGenerationComplete: waiting for Send to disappear (generation start, 15s)');
+  const started = await sendButton
+    .waitFor({ state: 'hidden', timeout: 15000 })
     .then(() => true)
     .catch(() => false);
 
   if (!started) {
-    // No streaming control seen — either it finished instantly or the selector
-    // is stale. Settle on the network and bail; don't reload to "check".
-    debugLog('waitForGenerationComplete: Stop control never appeared, falling back to networkidle');
+    // Send never disappeared — generation may have finished instantly, or the
+    // submit control changed. Settle on the network and bail; don't reload to "check".
+    debugLog('waitForGenerationComplete: Send never disappeared; networkidle fallback');
     await context.page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
-    process.stderr.write('[ai-web-bridge] generation: no Stop control observed; used networkidle fallback\n');
+    process.stderr.write('[ai-web-bridge] generation: Send control never disappeared; used networkidle fallback\n');
     return 'unobserved';
   }
 
-  debugLog('waitForGenerationComplete: Stop control visible — generation in progress, waiting up to 180s');
-  // Generation is streaming. Wait for the Stop control to detach/hide. Long
-  // timeout — a full canvas regeneration can take well over a minute. If it never
-  // hides, report 'timed_out' rather than claiming success.
-  const hidden = await stopControl
-    .first()
-    .waitFor({ state: 'hidden', timeout: 180000 })
+  debugLog('waitForGenerationComplete: generation in progress — waiting for Send to return (180s)');
+  // Generation is streaming. Wait for the Send button to reappear. Long timeout —
+  // a full canvas generation can take well over a minute. If it never returns,
+  // report 'timed_out' rather than claiming success.
+  const done = await sendButton
+    .waitFor({ state: 'visible', timeout: 180000 })
     .then(() => true)
     .catch(() => {
-      process.stderr.write('[ai-web-bridge] generation: Stop control still visible after 180s timeout\n');
+      process.stderr.write('[ai-web-bridge] generation: Send control did not return within 180s\n');
       return false;
     });
 
-  debugLog('waitForGenerationComplete: result', hidden ? 'completed' : 'timed_out');
+  debugLog('waitForGenerationComplete: result', done ? 'completed' : 'timed_out');
   // Brief settle so the final render lands before the after-screenshot.
   await context.page.waitForTimeout(1000);
-  return hidden ? 'completed' : 'timed_out';
+  return done ? 'completed' : 'timed_out';
 }
 
 /**
@@ -783,11 +788,11 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
       : null;
 
     const statusNote: Record<GenerationStatus, string> = {
-      completed: 'Generation finished on the new canvas (url).',
+      completed: 'Generation finished on the new canvas (url) — the composer Send button returned.',
       timed_out:
-        'Generation did NOT finish within 180s (Stop control still visible) — screenshot/summarize_design the url later (with NO name) to see the final result.',
+        'Generation did NOT finish within 180s (the composer Send button had not returned) — screenshot/summarize_design the url later (with NO name) to see the final result.',
       unobserved:
-        'Generation could not be confirmed (no Stop control observed) — verify by screenshotting the url (with NO name).'
+        'Generation could not be confirmed (the composer Send button never disappeared) — verify by screenshotting the url (with NO name).'
     };
 
     return {
@@ -856,11 +861,11 @@ const tell_canvas_chat: ActionDef<{ name: string; instruction: string }> = {
     // render when generationStatus === 'completed'.
     const statusNote: Record<GenerationStatus, string> = {
       completed:
-        'Generation finished: the Stop control appeared then cleared, so after_screenshot captures the finished result on canvas.url.',
+        'Generation finished: the composer Send button disappeared then returned, so after_screenshot captures the finished result on canvas.url.',
       timed_out:
-        'Generation did NOT finish within 180s (Stop control still visible). after_screenshot likely shows a partial/in-progress render — re-screenshot canvas.url later (with NO name) to see the final result; do not assume the instruction is complete.',
+        'Generation did NOT finish within 180s (the composer Send button had not returned). after_screenshot likely shows a partial/in-progress render — re-screenshot canvas.url later (with NO name) to see the final result; do not assume the instruction is complete.',
       unobserved:
-        'Generation could not be confirmed: no Stop control was observed (it may have finished instantly, or the control was renamed). after_screenshot may or may not show the final result — verify by re-screenshotting canvas.url (with NO name).'
+        'Generation could not be confirmed: the composer Send button never disappeared (it may have finished instantly, or the composer submit control changed). after_screenshot may or may not show the final result — verify by re-screenshotting canvas.url (with NO name).'
     };
 
     return {
