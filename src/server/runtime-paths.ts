@@ -21,6 +21,8 @@ export interface RuntimePaths {
   portFile: string;
   /** Per-profile exclusive launch lock (serializes concurrent Chromium launches). */
   lockFile: string;
+  /** Per-profile JSONL ledger of canvases created by automation (one line per create_canvas). */
+  createdLedgerFile: string;
   /** Per-profile log dir. */
   logsDir: string;
   /** Legacy profile dir from the pre-named-profiles era. Used only by the migration check. */
@@ -58,6 +60,7 @@ export function getRuntimePaths(name: string): RuntimePaths {
     pidFile: resolve(runtimeDir, 'chrome.pid'),
     portFile: resolve(runtimeDir, 'chrome.port'),
     lockFile: resolve(runtimeDir, 'launch.lock'),
+    createdLedgerFile: resolve(runtimeDir, 'created-canvases.jsonl'),
     logsDir,
     legacyProfileDir: resolve(root, 'profile'),
     legacyRuntimeDir: resolve(root, 'runtime'),

@@ -23,6 +23,8 @@ export interface ActionContext {
   page: Page;
   /** Underlying context, in case the action needs to open additional pages. */
   context: BrowserContext;
+  /** The automation profile this action is running against (for per-profile on-disk state). */
+  profile: string;
 }
 
 export interface ActionDef<P = unknown> extends ActionMetadata {

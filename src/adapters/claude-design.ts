@@ -12,9 +12,12 @@
  */
 
 import { z } from 'zod';
+import type { Locator } from 'playwright';
 import { mkdir } from 'node:fs/promises';
+import { existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { AdapterDef, ActionContext, ActionDef } from '../server/adapter-types.js';
+import { getRuntimePaths } from '../server/runtime-paths.js';
 import { wrapUntrusted } from '../lib/untrusted.js';
 import { checkInstruction } from '../lib/verbs.js';
 import { validateDestPath } from '../lib/paths.js';
@@ -489,6 +492,139 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
   return waitForGenerationComplete(context);
 }
 
+/**
+ * Reach a fresh, blank new-canvas composer. The autonomous loop needs a NEW
+ * canvas, never an accidental edit of whatever canvas the page is showing — so
+ * we REQUIRE an explicit "New design" entry point and throw (listing the
+ * candidate controls) rather than silently falling through to an existing
+ * canvas's composer, which sendCanvasChatInstruction would then mutate in place.
+ * TODO(verify): confirm the New-design control's accessible name on the live UI
+ * and tighten NEW_CANVAS_CONTROL.
+ */
+async function startNewCanvas(context: ActionContext): Promise<void> {
+  await ensureOnDesignHome(context);
+  const NEW_CANVAS_CONTROL = /new design|new canvas|create design|create a design|start (a )?new|new project/i;
+  const control = context.page
+    .getByRole('button', { name: NEW_CANVAS_CONTROL })
+    .or(context.page.getByRole('link', { name: NEW_CANVAS_CONTROL }))
+    .first();
+  const clicked = await control
+    .click({ timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!clicked) {
+    const controls = await context.page.evaluate(() =>
+      Array.from(document.querySelectorAll('button, a[role="button"], a'))
+        .map((element) => (element.getAttribute('aria-label') ?? element.textContent ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 40)
+    );
+    throw new Error(
+      `Could not find a "New design" control on ${DESIGN_HOME}. Candidate controls: ` +
+        `${controls.length ? controls.map((label) => `"${label}"`).join(', ') : '(none)'}. ` +
+        `Add its accessible name to NEW_CANVAS_CONTROL in claude-design.ts.`
+    );
+  }
+  await context.page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
+}
+
+/**
+ * Choose the named design system for the new canvas via Claude Design's
+ * design-system / style picker. Opens the picker, then clicks the option whose
+ * accessible name matches `name`; self-diagnoses (lists the options actually
+ * offered) when the trigger or the option isn't found. TODO(verify): confirm the
+ * picker trigger and option roles against the live UI.
+ */
+async function selectDesignSystem(context: ActionContext, name: string): Promise<void> {
+  const page = context.page;
+  // Tiered so a bare single word can't hijack the click: try specific multi-word
+  // phrases first, and only fall back to single words ("style"/"library"/"theme")
+  // if no specific control exists — otherwise an unrelated "Style" or "Library"
+  // button on the page could be clicked before the real design-system picker
+  // (same reasoning as COMPOSER_PLACEHOLDER's multi-word phrases).
+  const PICKER_TRIGGER_SPECIFIC = /design system|component library|design library/i;
+  const PICKER_TRIGGER_FALLBACK = /\b(style|library|theme)\b/i;
+  const openWith = async (name_pattern: RegExp): Promise<boolean> =>
+    page
+      .getByRole('button', { name: name_pattern })
+      .first()
+      .click({ timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+  const opened = (await openWith(PICKER_TRIGGER_SPECIFIC)) || (await openWith(PICKER_TRIGGER_FALLBACK));
+  if (!opened) {
+    throw new Error(
+      `Could not open the design-system picker (looked for a control named like ` +
+        `/design system|component library/, then /style|library|theme/). ` +
+        `Add its accessible name to PICKER_TRIGGER_SPECIFIC in claude-design.ts.`
+    );
+  }
+  // Tiered so DOM order can't let a stray button win over a real menu option:
+  // prefer proper option/menuitem roles, and only fall back to a plain button
+  // (some pickers render options as buttons) if neither role is present.
+  const clickOption = async (locator: Locator): Promise<boolean> =>
+    locator
+      .first()
+      .click({ timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+  const picked =
+    (await clickOption(page.getByRole('option', { name }).or(page.getByRole('menuitem', { name })))) ||
+    (await clickOption(page.getByRole('button', { name })));
+  if (!picked) {
+    const options = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[role="option"], [role="menuitem"]'))
+        .map((element) => (element.textContent ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 40)
+    );
+    throw new Error(
+      `Design system "${name}" not found in the picker. Available: ` +
+        `${options.length ? options.map((label) => `"${label}"`).join(', ') : '(none listed)'}.`
+    );
+  }
+}
+
+interface CreatedCanvasRecord {
+  url: string;
+  name: string;
+  instruction: string;
+  design_system: string | null;
+  created_at: string;
+}
+
+/**
+ * Append one line to the per-profile created-canvases ledger so the autonomous
+ * loop harness can count and rate-limit its OWN creations (distinct from
+ * pre-existing canvases) and enforce a creation budget. Best-effort: a ledger
+ * write failure never fails the create. Returns the ledger path, or null if the
+ * write was skipped/failed.
+ */
+export function recordCreatedCanvas(profile: string, record: CreatedCanvasRecord): string | null {
+  try {
+    const paths = getRuntimePaths(profile);
+    if (!existsSync(paths.runtimeDir)) mkdirSync(paths.runtimeDir, { recursive: true });
+    appendFileSync(paths.createdLedgerFile, JSON.stringify(record) + '\n', 'utf8');
+    return paths.createdLedgerFile;
+  } catch {
+    return null;
+  }
+}
+
+const count_designs: ActionDef<Record<string, never>> = {
+  description:
+    'Return the number of canvases currently in the Claude Design sidebar. Lightweight read for the autonomous loop harness to check against a creation cap before calling create_canvas.',
+  params: z.object({}).strict(),
+  risk_level: 'read',
+  mutates_state: false,
+  writes_files: false,
+  requires_confirmation: false,
+  run: async (context) => {
+    const entries = await readSidebar(context);
+    return { count: entries.length };
+  }
+};
+
 const inspect_canvas: ActionDef<{ include_buttons: boolean }> = {
   description:
     'Debug: snapshot current canvas state — URL, visible composer placeholders, and design system component/token info. Call to verify what state the browser is in, or to discover what design system assets are available before composing an instruction.',
@@ -555,6 +691,98 @@ const inspect_canvas: ActionDef<{ include_buttons: boolean }> = {
 
     debugLog('inspect_canvas: result', result);
     return result;
+  }
+};
+
+const create_canvas: ActionDef<{ instruction: string; design_system?: string }> = {
+  description:
+    'Create a NEW Claude Design canvas and generate the first design in it from `instruction`. Optionally pass `design_system` to pick a design system before generating. Returns the new canvas name/url and generation status. Use tell_canvas_chat for follow-up edits to an EXISTING canvas.',
+  params: z
+    .object({
+      instruction: z.string().min(1).max(2000),
+      design_system: z.string().min(1).optional()
+    })
+    .strict(),
+  risk_level: 'mutation',
+  mutates_state: true,
+  // Emits a file to disk: the per-profile created-canvases ledger (returned as
+  // ledger_path for the harness to read). True per the "emits files to disk"
+  // contract even though it's bookkeeping, not a user-facing artifact.
+  writes_files: true,
+  // Non-destructive unlike tell_canvas_chat (creates a fresh canvas rather than
+  // overwriting an existing one), and the autonomous loop drives it unattended.
+  requires_confirmation: false,
+  run: async (context, { instruction, design_system }) => {
+    const verbCheck = checkInstruction(instruction);
+    if (!verbCheck.ok) {
+      throw new Error(
+        `Refused: ${verbCheck.reason}. To proceed, run the action manually in the automation browser.`
+      );
+    }
+
+    // Snapshot existing canvas URLs BEFORE creating, so we can confirm the URL we
+    // end on is genuinely new (not an accidental edit of an existing canvas).
+    const beforeUrls = new Set((await readSidebar(context)).map((entry) => entry.url));
+
+    await startNewCanvas(context);
+    if (design_system) await selectDesignSystem(context, design_system);
+
+    const generationStatus = await sendCanvasChatInstruction(context, instruction);
+
+    // Resolve the new canvas from the CURRENT page only — do NOT call readSidebar
+    // here: it navigates to the design home and would abort an in-flight/just-
+    // finished generation. The post-generation URL is the new canvas.
+    const url = context.page.url();
+    const name = await context.page
+      .evaluate(() => {
+        const heading = document.querySelector('[role="heading"], h1, h2');
+        return (heading?.textContent ?? document.title ?? '').trim();
+      })
+      .catch(() => '');
+    const createdNew = !beforeUrls.has(url);
+
+    // Record the creation to the per-profile ledger so the loop harness can
+    // count/cap its OWN creations. Only log a genuinely new canvas — never an
+    // accidental in-place edit (createdNew === false).
+    const ledgerPath = createdNew
+      ? recordCreatedCanvas(context.profile, {
+          url,
+          name: name || '(untitled)',
+          instruction,
+          design_system: design_system ?? null,
+          created_at: new Date().toISOString()
+        })
+      : null;
+
+    const statusNote: Record<GenerationStatus, string> = {
+      completed: 'Generation finished on the new canvas (url).',
+      timed_out:
+        'Generation did NOT finish within 180s (Stop control still visible) — screenshot/summarize_design the url later (with NO name) to see the final result.',
+      unobserved:
+        'Generation could not be confirmed (no Stop control observed) — verify by screenshotting the url (with NO name).'
+    };
+
+    return {
+      created: { name: name || '(untitled)', url, last_modified: null },
+      created_new: createdNew,
+      // Harness self-governance signals: the sidebar count observed just before
+      // this creation (so total-after ≈ canvas_count_before + 1 when created_new),
+      // and the ledger path where this profile's creations accumulate (one JSONL
+      // line each) for counting/capping against a per-run budget.
+      canvas_count_before: beforeUrls.size,
+      ledger_path: ledgerPath,
+      generation_status: generationStatus,
+      generation_completed: generationStatus === 'completed',
+      design_system: design_system ?? null,
+      instruction,
+      note:
+        (createdNew
+          ? 'A new canvas was created at url. '
+          : 'WARNING: the resulting url already existed before this call — the "New design" control may not have started a fresh canvas, so an EXISTING canvas may have been modified. Verify before relying on this. ') +
+        `${statusNote[generationStatus]} ` +
+        'Do NOT re-open or re-navigate to check progress — that reloads the page and aborts generation. Use screenshot/summarize_design with NO name to inspect the current canvas. ' +
+        'Harness: this creation was appended to ledger_path (when created_new); use count_designs to check the live total against a creation cap before the next create_canvas.'
+    };
   }
 };
 
@@ -635,6 +863,8 @@ export const adapter: AdapterDef = {
     export_design,
     summarize_design,
     inspect_canvas,
+    count_designs,
+    create_canvas,
     tell_canvas_chat
   }
 };

@@ -105,7 +105,7 @@ test('server in dev mode registers web_eval as a third tool', async () => {
   }
 });
 
-test('web_list_adapters returns the claude-design adapter with all seven actions', async () => {
+test('web_list_adapters returns the claude-design adapter with all nine actions', async () => {
   const { child, client } = await startServer();
   try {
     const res = await client.request('tools/call', {
@@ -120,6 +120,8 @@ test('web_list_adapters returns the claude-design adapter with all seven actions
 
     const actionNames = adapter.actions.map((a) => a.name).sort();
     assert.deepEqual(actionNames, [
+      'count_designs',
+      'create_canvas',
       'export_design',
       'inspect_canvas',
       'list_designs',
@@ -139,8 +141,14 @@ test('web_list_adapters returns the claude-design adapter with all seven actions
     assert.equal(tcc.risk_level, 'mutation');
     assert.equal(tcc.mutates_state, true);
 
+    // create_canvas is a mutation (it generates a design) but non-destructive,
+    // so it does not require confirmation the way in-place tell_canvas_chat does.
+    const create = adapter.actions.find((a) => a.name === 'create_canvas')!;
+    assert.equal(create.risk_level, 'mutation');
+    assert.equal(create.mutates_state, true);
+
     // Read-only actions must not claim mutation.
-    for (const name of ['list_designs', 'open_design', 'summarize_design', 'screenshot']) {
+    for (const name of ['list_designs', 'open_design', 'summarize_design', 'screenshot', 'count_designs']) {
       const a = adapter.actions.find((x) => x.name === name)!;
       assert.equal(a.mutates_state, false, `${name} should not claim mutates_state`);
     }
