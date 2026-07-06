@@ -568,8 +568,15 @@ async function selectDesignSystem(context: ActionContext, name: string): Promise
 
   // Idempotent: the trigger's text is the current selection. If it already shows
   // the requested DS, don't open+toggle (which in a multi-select would clear it).
+  // Match on whole comma/newline-separated tokens, NOT a raw substring — otherwise
+  // a current value like "Cairn UI Extended" would falsely satisfy a request for
+  // "Cairn UI" and skip selecting the right one.
   const currentValue = (await trigger.textContent().catch(() => '')) ?? '';
-  if (currentValue.toLowerCase().includes(name.toLowerCase())) return;
+  const target = name.trim().toLowerCase();
+  const alreadySelected = currentValue
+    .split(/[,\n]/)
+    .some((token) => token.trim().toLowerCase() === target);
+  if (alreadySelected) return;
 
   await trigger.click({ timeout: 5000 });
   const dialog = page.getByRole('dialog').first();
@@ -598,7 +605,8 @@ async function selectDesignSystem(context: ActionContext, name: string): Promise
   }
 
   // Multi-select dialog: commit + close so the composer is interactable next.
-  await page
+  // Scoped to the dialog (like the row) so a stray "Done" elsewhere can't win.
+  await dialog
     .getByRole('button', { name: /^done$/i })
     .first()
     .click({ timeout: 5000 })
