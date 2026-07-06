@@ -705,7 +705,10 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
     .strict(),
   risk_level: 'mutation',
   mutates_state: true,
-  writes_files: false,
+  // Emits a file to disk: the per-profile created-canvases ledger (returned as
+  // ledger_path for the harness to read). True per the "emits files to disk"
+  // contract even though it's bookkeeping, not a user-facing artifact.
+  writes_files: true,
   // Non-destructive unlike tell_canvas_chat (creates a fresh canvas rather than
   // overwriting an existing one), and the autonomous loop drives it unattended.
   requires_confirmation: false,
