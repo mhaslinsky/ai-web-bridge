@@ -297,6 +297,11 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<{ profil
       stdio: ['ignore', stdoutFd, stderrFd]
     });
     if (typeof child.pid !== 'number') {
+      // spawn returns pid:undefined on failure (it never throws synchronously),
+      // so close the parent's log FDs on this error path too — otherwise repeated
+      // spawn failures leak two descriptors each in the long-lived MCP server.
+      closeSync(stdoutFd);
+      closeSync(stderrFd);
       throw new Error('Failed to spawn Chromium: no PID returned.');
     }
     child.unref();
