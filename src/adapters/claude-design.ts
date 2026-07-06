@@ -788,11 +788,11 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
       : null;
 
     const statusNote: Record<GenerationStatus, string> = {
-      completed: 'Generation finished on the new canvas (url).',
+      completed: 'Generation finished on the new canvas (url) — the composer Send button returned.',
       timed_out:
-        'Generation did NOT finish within 180s (Stop control still visible) — screenshot/summarize_design the url later (with NO name) to see the final result.',
+        'Generation did NOT finish within 180s (the composer Send button had not returned) — screenshot/summarize_design the url later (with NO name) to see the final result.',
       unobserved:
-        'Generation could not be confirmed (no Stop control observed) — verify by screenshotting the url (with NO name).'
+        'Generation could not be confirmed (the composer Send button never disappeared) — verify by screenshotting the url (with NO name).'
     };
 
     return {
@@ -861,11 +861,11 @@ const tell_canvas_chat: ActionDef<{ name: string; instruction: string }> = {
     // render when generationStatus === 'completed'.
     const statusNote: Record<GenerationStatus, string> = {
       completed:
-        'Generation finished: the Stop control appeared then cleared, so after_screenshot captures the finished result on canvas.url.',
+        'Generation finished: the composer Send button disappeared then returned, so after_screenshot captures the finished result on canvas.url.',
       timed_out:
-        'Generation did NOT finish within 180s (Stop control still visible). after_screenshot likely shows a partial/in-progress render — re-screenshot canvas.url later (with NO name) to see the final result; do not assume the instruction is complete.',
+        'Generation did NOT finish within 180s (the composer Send button had not returned). after_screenshot likely shows a partial/in-progress render — re-screenshot canvas.url later (with NO name) to see the final result; do not assume the instruction is complete.',
       unobserved:
-        'Generation could not be confirmed: no Stop control was observed (it may have finished instantly, or the control was renamed). after_screenshot may or may not show the final result — verify by re-screenshotting canvas.url (with NO name).'
+        'Generation could not be confirmed: the composer Send button never disappeared (it may have finished instantly, or the composer submit control changed). after_screenshot may or may not show the final result — verify by re-screenshotting canvas.url (with NO name).'
     };
 
     return {
