@@ -26,6 +26,16 @@ import { captureSnapshot } from '../lib/snapshot.js';
 const DESIGN_HOME = 'https://claude.ai/design';
 const ALLOWED_ORIGINS = ['claude.ai'] as const;
 
+/**
+ * Accessible-name patterns for the "start a new canvas" entry point on
+ * claude.ai/design. The live UI has renamed this control before (it currently
+ * reads "…or start a blank project"), so keep this a forgiving union and extend
+ * it when startNewCanvas's self-diagnosing error surfaces a new label.
+ * Exported for testing.
+ */
+export const NEW_CANVAS_CONTROL =
+  /new design|new canvas|create design|create a design|start (a )?new|new project|blank project/i;
+
 const DEBUG = process.env.AI_WEB_BRIDGE_DEBUG === '1' || process.env.AI_WEB_BRIDGE_DEV === '1';
 
 function debugLog(msg: string, data?: unknown): void {
@@ -503,7 +513,6 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
  */
 async function startNewCanvas(context: ActionContext): Promise<void> {
   await ensureOnDesignHome(context);
-  const NEW_CANVAS_CONTROL = /new design|new canvas|create design|create a design|start (a )?new|new project/i;
   const control = context.page
     .getByRole('button', { name: NEW_CANVAS_CONTROL })
     .or(context.page.getByRole('link', { name: NEW_CANVAS_CONTROL }))
