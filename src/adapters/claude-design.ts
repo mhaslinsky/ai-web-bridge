@@ -14,8 +14,10 @@
 import { z } from 'zod';
 import type { Locator } from 'playwright';
 import { mkdir } from 'node:fs/promises';
+import { existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { AdapterDef, ActionContext, ActionDef } from '../server/adapter-types.js';
+import { getRuntimePaths } from '../server/runtime-paths.js';
 import { wrapUntrusted } from '../lib/untrusted.js';
 import { checkInstruction } from '../lib/verbs.js';
 import { validateDestPath } from '../lib/paths.js';
@@ -550,6 +552,46 @@ async function selectDesignSystem(context: ActionContext, name: string): Promise
   }
 }
 
+interface CreatedCanvasRecord {
+  url: string;
+  name: string;
+  instruction: string;
+  design_system: string | null;
+  created_at: string;
+}
+
+/**
+ * Append one line to the per-profile created-canvases ledger so the autonomous
+ * loop harness can count and rate-limit its OWN creations (distinct from
+ * pre-existing canvases) and enforce a creation budget. Best-effort: a ledger
+ * write failure never fails the create. Returns the ledger path, or null if the
+ * write was skipped/failed.
+ */
+export function recordCreatedCanvas(profile: string, record: CreatedCanvasRecord): string | null {
+  try {
+    const paths = getRuntimePaths(profile);
+    if (!existsSync(paths.runtimeDir)) mkdirSync(paths.runtimeDir, { recursive: true });
+    appendFileSync(paths.createdLedgerFile, JSON.stringify(record) + '\n', 'utf8');
+    return paths.createdLedgerFile;
+  } catch {
+    return null;
+  }
+}
+
+const count_designs: ActionDef<Record<string, never>> = {
+  description:
+    'Return the number of canvases currently in the Claude Design sidebar. Lightweight read for the autonomous loop harness to check against a creation cap before calling create_canvas.',
+  params: z.object({}).strict(),
+  risk_level: 'read',
+  mutates_state: false,
+  writes_files: false,
+  requires_confirmation: false,
+  run: async (context) => {
+    const entries = await readSidebar(context);
+    return { count: entries.length };
+  }
+};
+
 const create_canvas: ActionDef<{ instruction: string; design_system?: string }> = {
   description:
     'Create a NEW Claude Design canvas and generate the first design in it from `instruction`. Optionally pass `design_system` to pick a design system before generating. Returns the new canvas name/url and generation status. Use tell_canvas_chat for follow-up edits to an EXISTING canvas.',
@@ -594,6 +636,19 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
       .catch(() => '');
     const createdNew = !beforeUrls.has(url);
 
+    // Record the creation to the per-profile ledger so the loop harness can
+    // count/cap its OWN creations. Only log a genuinely new canvas — never an
+    // accidental in-place edit (createdNew === false).
+    const ledgerPath = createdNew
+      ? recordCreatedCanvas(context.profile, {
+          url,
+          name: name || '(untitled)',
+          instruction,
+          design_system: design_system ?? null,
+          created_at: new Date().toISOString()
+        })
+      : null;
+
     const statusNote: Record<GenerationStatus, string> = {
       completed: 'Generation finished on the new canvas (url).',
       timed_out:
@@ -605,6 +660,12 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
     return {
       created: { name: name || '(untitled)', url, last_modified: null },
       created_new: createdNew,
+      // Harness self-governance signals: the sidebar count observed just before
+      // this creation (so total-after ≈ canvas_count_before + 1 when created_new),
+      // and the ledger path where this profile's creations accumulate (one JSONL
+      // line each) for counting/capping against a per-run budget.
+      canvas_count_before: beforeUrls.size,
+      ledger_path: ledgerPath,
       generation_status: generationStatus,
       generation_completed: generationStatus === 'completed',
       design_system: design_system ?? null,
@@ -614,7 +675,8 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
           ? 'A new canvas was created at url. '
           : 'WARNING: the resulting url already existed before this call — the "New design" control may not have started a fresh canvas, so an EXISTING canvas may have been modified. Verify before relying on this. ') +
         `${statusNote[generationStatus]} ` +
-        'Do NOT re-open or re-navigate to check progress — that reloads the page and aborts generation. Use screenshot/summarize_design with NO name to inspect the current canvas.'
+        'Do NOT re-open or re-navigate to check progress — that reloads the page and aborts generation. Use screenshot/summarize_design with NO name to inspect the current canvas. ' +
+        'Harness: this creation was appended to ledger_path (when created_new); use count_designs to check the live total against a creation cap before the next create_canvas.'
     };
   }
 };
@@ -695,6 +757,7 @@ export const adapter: AdapterDef = {
     screenshot,
     export_design,
     summarize_design,
+    count_designs,
     create_canvas,
     tell_canvas_chat
   }

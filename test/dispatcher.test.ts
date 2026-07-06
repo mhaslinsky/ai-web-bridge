@@ -16,7 +16,8 @@ function makeFakeContext(): BrowserContext {
 function makeBrowser(pageUrl: string): BrowserAccess {
   return {
     getContext: async () => makeFakeContext(),
-    getPage: async () => makeFakePage(pageUrl)
+    getPage: async () => makeFakePage(pageUrl),
+    getProfile: () => 'test'
   };
 }
 

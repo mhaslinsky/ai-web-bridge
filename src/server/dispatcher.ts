@@ -2,6 +2,7 @@ import type { BrowserContext, Page } from 'playwright';
 import { ActionQueue } from '../lib/action-queue.js';
 import { assertAllowedOrigin, OriginPolicyError } from '../lib/origin-policy.js';
 import { getContext, getPage } from './browser.js';
+import { getActiveProfile } from './profile-store.js';
 import type { AdapterDef, ActionDef } from './adapter-types.js';
 
 const queue = new ActionQueue();
@@ -13,11 +14,14 @@ const queue = new ActionQueue();
 export interface BrowserAccess {
   getContext: () => Promise<BrowserContext>;
   getPage: (url?: string) => Promise<Page>;
+  /** Resolve the profile the action runs against; surfaced to actions via ActionContext.profile. */
+  getProfile: () => string;
 }
 
 const defaultBrowserAccess: BrowserAccess = {
   getContext,
-  getPage
+  getPage,
+  getProfile: getActiveProfile
 };
 
 export interface RunResult {
@@ -66,6 +70,8 @@ export async function dispatch(
   return queue.run(async () => {
     const context = await browser.getContext();
     const page = await browser.getPage(adapter.default_url);
+    // Resolve AFTER getContext/getPage so first-touch profile init has run.
+    const profile = browser.getProfile();
 
     try {
       assertAllowedOrigin(page, adapter.allowed_origins);
@@ -76,7 +82,7 @@ export async function dispatch(
       throw originError;
     }
 
-    const result = await action.run({ page, context }, parsedArgs.data);
+    const result = await action.run({ page, context, profile }, parsedArgs.data);
 
     return {
       result,
