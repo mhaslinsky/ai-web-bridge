@@ -148,16 +148,27 @@ export async function withLaunchLock<T>(profile: string, fn: () => Promise<T>, t
         }
       }
       if (reclaim) {
-        // Re-read immediately before unlinking and remove ONLY if the lock still
-        // holds the same dead PID (or is still empty). This closes the cross-process
-        // race where a racing reclaimer creates a fresh lock with its own live PID
-        // between our read and our unlink — we must not delete that live lock.
+        // Re-read immediately before unlinking and remove ONLY if the lock is
+        // still the one we judged reclaimable: the same dead PID, or — when the
+        // eligible lock had no parseable PID — still not a valid live PID (empty
+        // OR non-numeric garbage). Matching the null case on `=== ''` alone left
+        // non-empty garbage eligible-but-never-unlinked, spinning forever. The
+        // re-read still guards the cross-process race: if a racer wrote a fresh
+        // live PID in between, `current` now parses to a valid PID and we back off.
         try {
           const current = readFileSync(paths.lockFile, 'utf8').trim();
-          const sameHolder = holderPid !== null ? Number(current) === holderPid : current === '';
-          if (sameHolder) unlinkSync(paths.lockFile);
+          const currentPid = Number(current);
+          const stillReclaimable =
+            holderPid !== null ? currentPid === holderPid : !(Number.isInteger(currentPid) && currentPid > 0);
+          if (stillReclaimable) unlinkSync(paths.lockFile);
         } catch {
           // Vanished or unreadable — another waiter handled it; retry.
+        }
+        // Honor the deadline on the reclaim path too, so a lock that keeps
+        // reappearing (adversarial recreation, or an unlink that loses a race)
+        // can't spin past the timeout.
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out acquiring launch lock for profile "${profile}" (reclaim did not converge).`);
         }
         continue;
       }

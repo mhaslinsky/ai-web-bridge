@@ -127,3 +127,26 @@ test('withLaunchLock: reclaims an empty lock left by a writer that died mid-crea
     assert.ok(!existsSync(paths.lockFile), 'lock released');
   });
 });
+
+test('withLaunchLock: reclaims a lock with non-empty garbage content (no infinite loop)', async () => {
+  await withTempHome(async () => {
+    const paths = getRuntimePaths(PROFILE);
+    mkdirSync(paths.runtimeDir, { recursive: true });
+    // Corrupt lock (partial write from a crash): non-empty, non-numeric. Before
+    // the fix this was eligible-but-never-unlinked and spun past the deadline.
+    writeFileSync(paths.lockFile, 'corrupt', 'utf8');
+    const longAgo = new Date(Date.now() - 60_000);
+    utimesSync(paths.lockFile, longAgo, longAgo);
+    let ran = false;
+    await withLaunchLock(
+      PROFILE,
+      async () => {
+        ran = true;
+        return true;
+      },
+      2000
+    );
+    assert.ok(ran, 'fn ran after reclaiming the corrupt lock');
+    assert.ok(!existsSync(paths.lockFile), 'lock released');
+  });
+});
