@@ -29,11 +29,13 @@ const ALLOWED_ORIGINS = ['claude.ai'] as const;
  * Accessible-name patterns for the "start a new canvas" entry point on
  * claude.ai/design. The live UI has renamed this control before (it currently
  * reads "…or start a blank project"), so keep this a forgiving union and extend
- * it when startNewCanvas's self-diagnosing error surfaces a new label.
+ * it when startNewCanvas's self-diagnosing error surfaces a new label. The
+ * current type picker uses "Prototype" for the general-purpose canvas this
+ * action creates; other entries create materially different artifacts.
  * Exported for testing.
  */
 export const NEW_CANVAS_CONTROL =
-  /new design|new canvas|create design|create a design|start (a )?new|new project|blank project/i;
+  /new design|new canvas|create design|create a design|start (a )?new|new project|blank project|prototype/i;
 
 const DEBUG = process.env.AI_WEB_BRIDGE_DEBUG === '1' || process.env.AI_WEB_BRIDGE_DEV === '1';
 
@@ -73,24 +75,38 @@ interface DesignEntry {
   last_modified: string | null;
 }
 
+/**
+ * Refuse to confuse a failed sidebar scrape with an empty workspace. A zero
+ * count is safety-critical: create_canvas uses it to prove it did not reopen an
+ * existing canvas, and callers use it to enforce creation caps.
+ */
+export function requireDiscoveredDesigns<T>(entries: T[]): T[] {
+  if (entries.length > 0) return entries;
+  throw new Error(
+    'Claude Design sidebar discovery returned no canvases. Refusing to report an empty workspace because the sidebar locator may be stale. ' +
+      'Probe the live DOM with dev-mode web_eval and update readSidebar in claude-design.ts before retrying.'
+  );
+}
+
 /** Enumerate the canvases shown in the Claude Design home sidebar and return name+url+timestamp for each. */
 async function readSidebar(context: ActionContext): Promise<DesignEntry[]> {
   await ensureOnDesignHome(context);
   // TODO(verify): the sidebar list may lazy-load; wait briefly for stability.
   debugLog('readSidebar: waiting for networkidle');
   await context.page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => undefined);
-  debugLog('readSidebar: networkidle settled, extracting anchors');
+  debugLog('readSidebar: networkidle settled, extracting canvas rows');
 
-  // Heuristic: anchors pointing at design URLs. Inside each anchor, the title
-  // and metadata may be siblings — innerText concatenates them. Strategy:
-  //   1. Prefer a child heading element if present.
-  //   2. Otherwise split on the known "Your design" marker, which precedes the
-  //      timestamp on every Claude Design sidebar entry observed so far.
-  //   3. Fallback: full text content.
+  // Claude Design currently renders each canvas as a table row. The link is an
+  // empty overlay, while the title and relative timestamp live in the first two
+  // table cells. Keep the anchor-content extraction below for older/A-B-tested
+  // layouts where those cells are absent.
   const entries = await context.page.evaluate(() => {
     const results: Array<{ name: string; url: string; last_modified: string | null }> = [];
-    const anchors = Array.from(document.querySelectorAll('a[href*="/design/"]')) as HTMLAnchorElement[];
+    const tableAnchors = Array.from(document.querySelectorAll('a[href^="/design/p/"]')) as HTMLAnchorElement[];
+    const fallbackAnchors = Array.from(document.querySelectorAll('a[href*="/design/"]')) as HTMLAnchorElement[];
+    const anchors = [...new Set([...tableAnchors, ...fallbackAnchors])];
     const MARKER = 'Your design';
+    const seenRows = new Set<HTMLTableRowElement>();
     for (const anchor of anchors) {
       const href = anchor.getAttribute('href') ?? '';
       if (!/\/design\/[A-Za-z0-9_-]+/.test(href)) continue;
@@ -99,17 +115,25 @@ async function readSidebar(context: ActionContext): Promise<DesignEntry[]> {
       let name = '';
       let last_modified: string | null = null;
 
-      const headingElement = anchor.querySelector('[role="heading"], h1, h2, h3, h4, h5, h6');
-      if (headingElement?.textContent) name = headingElement.textContent.trim();
-
-      const timeElement = anchor.querySelector('time') ?? anchor.parentElement?.querySelector('time') ?? null;
-      if (timeElement) {
-        const datetimeAttribute = timeElement.getAttribute('datetime');
-        const timeText = (timeElement.textContent ?? '').trim();
-        last_modified = datetimeAttribute ?? (timeText || null);
+      const row = anchor.closest('tr');
+      if (row && !seenRows.has(row)) {
+        seenRows.add(row);
+        const cells = Array.from(row.querySelectorAll('td'));
+        name = (cells[0]?.textContent ?? '').trim();
+        last_modified = (cells[1]?.textContent ?? '').trim() || null;
       }
 
       if (!name) {
+        const headingElement = anchor.querySelector('[role="heading"], h1, h2, h3, h4, h5, h6');
+        if (headingElement?.textContent) name = headingElement.textContent.trim();
+
+        const timeElement = anchor.querySelector('time') ?? anchor.parentElement?.querySelector('time') ?? null;
+        if (timeElement) {
+          const datetimeAttribute = timeElement.getAttribute('datetime');
+          const timeText = (timeElement.textContent ?? '').trim();
+          last_modified = datetimeAttribute ?? (timeText || null);
+        }
+
         const fullText = (anchor.textContent ?? '').trim();
         const markerIndex = fullText.indexOf(MARKER);
         if (markerIndex > 0) {
@@ -202,7 +226,7 @@ const list_designs: ActionDef<{}> = {
   writes_files: false,
   requires_confirmation: false,
   run: async (context) => {
-    const designs = await readSidebar(context);
+    const designs = requireDiscoveredDesigns(await readSidebar(context));
     return { count: designs.length, designs };
   }
 };
@@ -653,7 +677,7 @@ const count_designs: ActionDef<Record<string, never>> = {
   writes_files: false,
   requires_confirmation: false,
   run: async (context) => {
-    const entries = await readSidebar(context);
+    const entries = requireDiscoveredDesigns(await readSidebar(context));
     return { count: entries.length };
   }
 };
@@ -755,7 +779,7 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
 
     // Snapshot existing canvas URLs BEFORE creating, so we can confirm the URL we
     // end on is genuinely new (not an accidental edit of an existing canvas).
-    const beforeUrls = new Set((await readSidebar(context)).map((entry) => entry.url));
+    const beforeUrls = new Set(requireDiscoveredDesigns(await readSidebar(context)).map((entry) => entry.url));
 
     await startNewCanvas(context);
     if (design_system) await selectDesignSystem(context, design_system);
