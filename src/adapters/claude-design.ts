@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { mkdir } from 'node:fs/promises';
 import { existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import type { Locator } from 'playwright';
 import type { AdapterDef, ActionContext, ActionDef } from '../server/adapter-types.js';
 import { getRuntimePaths } from '../server/runtime-paths.js';
 import { wrapUntrusted } from '../lib/untrusted.js';
@@ -29,11 +30,18 @@ const ALLOWED_ORIGINS = ['claude.ai'] as const;
  * Accessible-name patterns for the "start a new canvas" entry point on
  * claude.ai/design. The live UI has renamed this control before (it currently
  * reads "…or start a blank project"), so keep this a forgiving union and extend
- * it when startNewCanvas's self-diagnosing error surfaces a new label.
+ * it when startNewCanvas's self-diagnosing error surfaces a new label. The
+ * current type picker uses "Prototype" for the general-purpose canvas this
+ * action creates; other entries create materially different artifacts.
  * Exported for testing.
  */
 export const NEW_CANVAS_CONTROL =
   /new design|new canvas|create design|create a design|start (a )?new|new project|blank project/i;
+
+const PROTOTYPE_CANVAS_TEST_ID = 'carousel-type-prototype';
+const HOME_COMPOSER_TEST_ID = 'home-composer-input';
+const CANVAS_COMPOSER_TEST_ID = 'chat-composer-input';
+const CANVAS_SEND_TEST_ID = 'chat-send-button';
 
 const DEBUG = process.env.AI_WEB_BRIDGE_DEBUG === '1' || process.env.AI_WEB_BRIDGE_DEV === '1';
 
@@ -73,32 +81,47 @@ interface DesignEntry {
   last_modified: string | null;
 }
 
-/** Enumerate the canvases shown in the Claude Design home sidebar and return name+url+timestamp for each. */
-async function readSidebar(context: ActionContext): Promise<DesignEntry[]> {
-  await ensureOnDesignHome(context);
-  // TODO(verify): the sidebar list may lazy-load; wait briefly for stability.
-  debugLog('readSidebar: waiting for networkidle');
-  await context.page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => undefined);
-  debugLog('readSidebar: networkidle settled, extracting anchors');
+/**
+ * Refuse to confuse a failed sidebar scrape with an empty workspace. A zero
+ * count is safety-critical: create_canvas uses it to prove it did not reopen an
+ * existing canvas, and callers use it to enforce creation caps.
+ */
+export function requireDiscoveredDesigns<T>(entries: T[]): T[] {
+  if (entries.length > 0) return entries;
+  throw new Error(
+    'Claude Design sidebar discovery returned no canvases. Refusing to report an empty workspace because the sidebar locator may be stale. ' +
+      'Probe the live DOM with dev-mode web_eval and update readSidebar in claude-design.ts before retrying.'
+  );
+}
 
-  // Heuristic: anchors pointing at design URLs. Inside each anchor, the title
-  // and metadata may be siblings — innerText concatenates them. Strategy:
-  //   1. Prefer a child heading element if present.
-  //   2. Otherwise split on the known "Your design" marker, which precedes the
-  //      timestamp on every Claude Design sidebar entry observed so far.
-  //   3. Fallback: full text content.
-  const entries = await context.page.evaluate(() => {
-    const results: Array<{ name: string; url: string; last_modified: string | null }> = [];
-    const anchors = Array.from(document.querySelectorAll('a[href*="/design/"]')) as HTMLAnchorElement[];
-    const MARKER = 'Your design';
-    for (const anchor of anchors) {
-      const href = anchor.getAttribute('href') ?? '';
-      if (!/\/design\/[A-Za-z0-9_-]+/.test(href)) continue;
-      const fullUrl = new URL(href, location.origin).toString();
+/** Extract Claude Design sidebar rows from either the current table or its legacy anchor layout. */
+export function extractSidebarEntries(): DesignEntry[] {
+  const documentRoot = document;
+  const origin = 'https://claude.ai';
+  const results: DesignEntry[] = [];
+  const tableAnchors = Array.from(documentRoot.querySelectorAll('a[href^="/design/p/"]')) as HTMLAnchorElement[];
+  const fallbackAnchors = Array.from(documentRoot.querySelectorAll('a[href*="/design/"]')) as HTMLAnchorElement[];
+  const anchors = [...new Set([...tableAnchors, ...fallbackAnchors])];
+  const marker = 'Your design';
+  const seenRows = new Set<HTMLTableRowElement>();
 
-      let name = '';
-      let last_modified: string | null = null;
+  for (const anchor of anchors) {
+    const href = anchor.getAttribute('href') ?? '';
+    if (!/\/design\/(?:p\/)?[A-Za-z0-9_-]+/.test(href)) continue;
 
+    const row = anchor.closest('tr');
+    if (row && seenRows.has(row)) continue;
+    if (row) seenRows.add(row);
+
+    let name = '';
+    let lastModified: string | null = null;
+    if (row) {
+      const cells = Array.from(row.querySelectorAll('td'));
+      name = (cells[0]?.textContent ?? '').trim();
+      lastModified = (cells[1]?.textContent ?? '').trim() || null;
+    }
+
+    if (!name) {
       const headingElement = anchor.querySelector('[role="heading"], h1, h2, h3, h4, h5, h6');
       if (headingElement?.textContent) name = headingElement.textContent.trim();
 
@@ -106,30 +129,40 @@ async function readSidebar(context: ActionContext): Promise<DesignEntry[]> {
       if (timeElement) {
         const datetimeAttribute = timeElement.getAttribute('datetime');
         const timeText = (timeElement.textContent ?? '').trim();
-        last_modified = datetimeAttribute ?? (timeText || null);
+        lastModified = datetimeAttribute ?? (timeText || null);
       }
 
-      if (!name) {
-        const fullText = (anchor.textContent ?? '').trim();
-        const markerIndex = fullText.indexOf(MARKER);
-        if (markerIndex > 0) {
-          name = fullText.slice(0, markerIndex).trim();
-          if (!last_modified) {
-            const trailingText = fullText.slice(markerIndex + MARKER.length).trim();
-            const trailingMatch = trailingText.match(/^[·••\s]+(.+)$/);
-            if (trailingMatch && trailingMatch[1]) last_modified = trailingMatch[1].trim();
-          }
-        } else {
-          name = fullText;
+      const fullText = (anchor.textContent ?? '').trim();
+      const markerIndex = fullText.indexOf(marker);
+      if (markerIndex > 0) {
+        name = fullText.slice(0, markerIndex).trim();
+        if (!lastModified) {
+          const trailingText = fullText.slice(markerIndex + marker.length).trim();
+          const trailingMatch = trailingText.match(/^[·••\s]+(.+)$/);
+          if (trailingMatch?.[1]) lastModified = trailingMatch[1].trim();
         }
+      } else {
+        name = fullText;
       }
-
-      if (!name) continue;
-      results.push({ name, url: fullUrl, last_modified });
     }
-    const seenUrls = new Set<string>();
-    return results.filter((entry) => (seenUrls.has(entry.url) ? false : (seenUrls.add(entry.url), true)));
-  });
+
+    if (!name) continue;
+    results.push({ name, url: new URL(href, origin).toString(), last_modified: lastModified });
+  }
+
+  const seenUrls = new Set<string>();
+  return results.filter((entry) => (seenUrls.has(entry.url) ? false : (seenUrls.add(entry.url), true)));
+}
+
+/** Enumerate the canvases shown in the Claude Design home sidebar and return name+url+timestamp for each. */
+async function readSidebar(context: ActionContext): Promise<DesignEntry[]> {
+  await ensureOnDesignHome(context);
+  // TODO(verify): the sidebar list may lazy-load; wait briefly for stability.
+  debugLog('readSidebar: waiting for networkidle');
+  await context.page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => undefined);
+  debugLog('readSidebar: networkidle settled, extracting canvas rows');
+
+  const entries = await context.page.evaluate(extractSidebarEntries);
 
   debugLog('readSidebar: found entries', entries.length);
   return entries;
@@ -202,7 +235,7 @@ const list_designs: ActionDef<{}> = {
   writes_files: false,
   requires_confirmation: false,
   run: async (context) => {
-    const designs = await readSidebar(context);
+    const designs = requireDiscoveredDesigns(await readSidebar(context));
     return { count: designs.length, designs };
   }
 };
@@ -364,12 +397,9 @@ const summarize_design: ActionDef<{ name?: string; max_chars: number }> = {
 type GenerationStatus = 'completed' | 'timed_out' | 'unobserved';
 
 async function waitForGenerationComplete(context: ActionContext): Promise<GenerationStatus> {
-  // Word-boundary (NOT anchored ^send$): the button's computed accessible name
-  // carries extra whitespace / an icon, so /^send$/i matched ZERO elements — which
-  // made waitFor({hidden}) resolve instantly on nothing and waitFor({visible}) hang
-  // the full timeout. /\bsend\b/i matches the real composer Send button (verified
-  // the only send-ish button on the canvas).
-  const sendButton = context.page.getByRole('button', { name: /\bsend\b/i }).first();
+  // The button has a stable test id; visible text is not dependable while the
+  // response streams because the control is removed from the DOM.
+  const sendButton = context.page.getByTestId(CANVAS_SEND_TEST_ID);
 
   debugLog('waitForGenerationComplete: waiting for Send to disappear (generation start, 15s)');
   const started = await sendButton
@@ -405,64 +435,45 @@ async function waitForGenerationComplete(context: ActionContext): Promise<Genera
 }
 
 /**
- * Resolve the canvas chat composer, whatever state the canvas is in. The
- * composer's placeholder is NOT stable: an empty canvas shows
- * "Describe what you want to create...", but a populated canvas swaps in a
- * follow-up composer with a different placeholder — so the old hardcoded
- * empty-canvas locator timed out on every populated canvas (writes failed, reads
- * worked). We match a union of known/likely placeholders instead, and when none
- * hit we throw a self-diagnosing error listing the placeholders actually on the
- * page (excluding the "Add a comment..." box) so a UI rename is a one-line fix
- * rather than a silent timeout. Extend COMPOSER_PLACEHOLDER when the error
- * surfaces a new one.
+ * Resolve the composer by its stable Claude Design test id. Placeholder copy is
+ * intentionally rotating marketing text, so it is not an automation contract.
  */
 async function resolveChatInput(context: ActionContext) {
   const page = context.page;
-  const COMPOSER_PLACEHOLDER =
-    /describe what you want to create|describe your changes|reply to claude|ask claude|message claude|make (a )?change|tell claude|what would you like|how can claude/i;
 
   debugLog('resolveChatInput: looking for composer on', page.url());
-  // Match either a <textarea>/<input> (placeholder attribute) or a
-  // contenteditable rich-text composer (ProseMirror/Tiptap/Slate). Those
-  // editors don't carry a `placeholder` attribute — getByPlaceholder misses
-  // them — but they're exposed as role="textbox" with the placeholder surfaced
-  // as the accessible name (aria-label), so getByRole catches them. The
-  // accessible-name filter also keeps us off the "Add a comment..." box. A
-  // contenteditable that sets ONLY data-placeholder (no accessible name) still
-  // won't match — that case falls to the self-diagnosing error below.
-  const candidate = page
-    .getByPlaceholder(COMPOSER_PLACEHOLDER)
-    .or(page.getByRole('textbox', { name: COMPOSER_PLACEHOLDER }))
-    .first();
-  const visible = await candidate
-    .waitFor({ state: 'visible', timeout: 10000 })
-    .then(() => true)
-    .catch(() => false);
-  if (visible) {
+  const candidate = page.getByTestId(HOME_COMPOSER_TEST_ID).or(page.getByTestId(CANVAS_COMPOSER_TEST_ID));
+  const visibleCandidate = await requireSingleVisibleLocator(candidate, 'Claude Design chat composer').catch(
+    () => null
+  );
+  if (visibleCandidate) {
     debugLog('resolveChatInput: composer found');
-    return candidate;
+    return visibleCandidate;
   }
 
   debugLog('resolveChatInput: composer not found, collecting diagnostics');
-  const placeholders = await context.page.evaluate(() => {
+  const inputs = await context.page.evaluate(() => {
     const els = Array.from(
       document.querySelectorAll('textarea, input, [contenteditable="true"]')
     ) as HTMLElement[];
     return els
       .map(
-        (el) =>
-          el.getAttribute('placeholder') ??
-          el.getAttribute('aria-placeholder') ??
-          el.getAttribute('data-placeholder') ??
-          el.getAttribute('aria-label') ??
-          ''
+        (element) => ({
+          testid: element.getAttribute('data-testid'),
+          label:
+            element.getAttribute('placeholder') ??
+            element.getAttribute('aria-placeholder') ??
+            element.getAttribute('data-placeholder') ??
+            element.getAttribute('aria-label') ??
+            ''
+        })
       )
-      .filter((p) => p && !/comment/i.test(p));
+      .filter((input) => input.label && !/comment/i.test(input.label));
   });
   throw new Error(
-    `Could not find the canvas chat composer. Visible input placeholders: ` +
-      `${placeholders.length ? placeholders.map((p) => `"${p}"`).join(', ') : '(none found)'}. ` +
-      `Add the missing placeholder to COMPOSER_PLACEHOLDER in claude-design.ts.`
+    `Could not find the Claude Design chat composer by test id. Visible inputs: ` +
+      `${inputs.length ? inputs.map((input) => `${input.testid ?? '(no test id)'}: "${input.label}"`).join(', ') : '(none found)'}. ` +
+      `Update the composer test-id locator in claude-design.ts.`
   );
 }
 
@@ -495,7 +506,7 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
   debugLog('sendCanvasChatInstruction: input cleared after submit?', inputCleared);
   if (!inputCleared) {
     debugLog('sendCanvasChatInstruction: falling back to Send button click');
-    const sendButton = context.page.locator('button', { hasText: /^\s*Send\s*$/ }).first();
+    const sendButton = context.page.getByTestId(CANVAS_SEND_TEST_ID);
     await sendButton.click({ timeout: 2000 }).catch(() => undefined);
   }
 
@@ -506,25 +517,47 @@ async function sendCanvasChatInstruction(context: ActionContext, instruction: st
   return waitForGenerationComplete(context);
 }
 
+async function requireSingleVisibleLocator(locator: Locator, purpose: string): Promise<Locator> {
+  const visibleCandidates: Locator[] = [];
+  const count = await locator.count();
+  for (let index = 0; index < count; index += 1) {
+    const candidate = locator.nth(index);
+    if (await candidate.isVisible().catch(() => false)) visibleCandidates.push(candidate);
+  }
+  if (visibleCandidates.length === 1) return visibleCandidates[0]!;
+  throw new Error(
+    `${purpose} must resolve to exactly one visible control; found ${visibleCandidates.length}. ` +
+      'Refusing to use an arbitrary first match because it could target the wrong canvas.'
+  );
+}
+
+/** Confirm that create_canvas remains on the safe home composer before it can type anything. */
+async function requireFreshCanvasComposer(context: ActionContext): Promise<void> {
+  const currentUrl = context.page.url();
+  if (currentUrl !== DESIGN_HOME && currentUrl !== `${DESIGN_HOME}/`) {
+    throw new Error(
+      `Refusing to send the initial instruction outside Claude Design home; current url is ${currentUrl}. ` +
+        'The new-canvas picker may have opened an existing canvas.'
+    );
+  }
+  await requireSingleVisibleLocator(context.page.getByTestId(HOME_COMPOSER_TEST_ID), 'Fresh canvas composer');
+}
+
 /**
- * Reach a fresh, blank new-canvas composer. The autonomous loop needs a NEW
- * canvas, never an accidental edit of whatever canvas the page is showing — so
- * we REQUIRE an explicit "New design" entry point and throw (listing the
- * candidate controls) rather than silently falling through to an existing
- * canvas's composer, which sendCanvasChatInstruction would then mutate in place.
- * TODO(verify): confirm the New-design control's accessible name on the live UI
- * and tighten NEW_CANVAS_CONTROL.
+ * Reach the fresh home composer without selecting an arbitrary text-matched
+ * control. Current Claude Design exposes a test-id'd Prototype type picker;
+ * older layouts retain the accessible-name fallback.
  */
 async function startNewCanvas(context: ActionContext): Promise<void> {
   await ensureOnDesignHome(context);
-  const control = context.page
-    .getByRole('button', { name: NEW_CANVAS_CONTROL })
-    .or(context.page.getByRole('link', { name: NEW_CANVAS_CONTROL }))
-    .first();
-  const clicked = await control
-    .click({ timeout: 5000 })
-    .then(() => true)
-    .catch(() => false);
+  const currentPicker = context.page.getByTestId(PROTOTYPE_CANVAS_TEST_ID);
+  const control = await requireSingleVisibleLocator(currentPicker, 'Prototype canvas type picker').catch(async () => {
+    const legacyControl = context.page
+      .getByRole('button', { name: NEW_CANVAS_CONTROL })
+      .or(context.page.getByRole('link', { name: NEW_CANVAS_CONTROL }));
+    return requireSingleVisibleLocator(legacyControl, 'Legacy new-canvas control');
+  });
+  const clicked = await control.click({ timeout: 5000 }).then(() => true).catch(() => false);
   if (!clicked) {
     const controls = await context.page.evaluate(() =>
       Array.from(document.querySelectorAll('button, a[role="button"], a'))
@@ -539,83 +572,57 @@ async function startNewCanvas(context: ActionContext): Promise<void> {
     );
   }
   await context.page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
+  await requireFreshCanvasComposer(context);
 }
 
-/** Accessible name of the design-system picker trigger (verified live: a button whose aria-label is "Choose design systems"; its text shows the current selection). Exported for testing. */
-export const DS_PICKER_TRIGGER = /choose design systems?/i;
+/** Static text inside the design-system picker trigger; selected names are separate descendants. */
+export const DS_PICKER_TRIGGER = 'Design system';
 
 /**
- * Choose the named design system for the new canvas. Verified against the live
- * claude.ai/design UI: the trigger is a button aria-labelled "Choose design
- * systems" (its text is the currently-selected DS); clicking it opens a
- * MULTI-SELECT role="dialog" whose rows are plain <button>s whose text starts
- * with the DS name (followed by fonts/badges), and a "Done" button commits and
- * closes the dialog. So this: (1) no-ops if the requested DS is already the
- * trigger's current value (avoids toggling it OFF), (2) opens the dialog,
- * (3) clicks the row button whose accessible name contains `name`, scoped to the
- * dialog, (4) clicks "Done". Self-diagnoses (lists the dialog's rows) if the row
- * isn't found. TODO(verify): only one DS ("Cairn UI") was present when mapped;
- * confirm multi-DS row/selected-state behavior when a second DS exists.
+ * Choose the named design system for the new canvas. The current picker has no
+ * dialog semantics: its rows use data-testid="ds-dropdown-row" and signal
+ * selection with a data-selected attribute. Read that state instead of parsing
+ * trigger prose, which keeps a multi-select row from being toggled off.
  */
 async function selectDesignSystem(context: ActionContext, name: string): Promise<void> {
   const page = context.page;
-  const trigger = page.getByRole('button', { name: DS_PICKER_TRIGGER }).first();
-  const triggerVisible = await trigger
-    .waitFor({ state: 'visible', timeout: 5000 })
-    .then(() => true)
-    .catch(() => false);
-  if (!triggerVisible) {
-    throw new Error(
-      `Could not find the design-system picker trigger (a button named like /choose design systems/). ` +
-        `Update DS_PICKER_TRIGGER in claude-design.ts.`
-    );
-  }
-
-  // Idempotent: the trigger's text is the current selection. If it already shows
-  // the requested DS, don't open+toggle (which in a multi-select would clear it).
-  // Match on whole comma/newline-separated tokens, NOT a raw substring — otherwise
-  // a current value like "Cairn UI Extended" would falsely satisfy a request for
-  // "Cairn UI" and skip selecting the right one.
-  const currentValue = (await trigger.textContent().catch(() => '')) ?? '';
-  const target = name.trim().toLowerCase();
-  const alreadySelected = currentValue
-    .split(/[,\n]/)
-    .some((token) => token.trim().toLowerCase() === target);
-  if (alreadySelected) return;
+  const label = page.getByText(DS_PICKER_TRIGGER, { exact: true });
+  const trigger = await requireSingleVisibleLocator(
+    page.locator('button').filter({ has: label }),
+    'Design-system picker trigger'
+  );
 
   await trigger.click({ timeout: 5000 });
-  const dialog = page.getByRole('dialog').first();
-  await dialog.waitFor({ state: 'visible', timeout: 5000 }).catch(() => undefined);
-
-  // Rows are plain buttons inside the dialog whose name contains the DS name.
-  // Scope to the dialog so token/component buttons elsewhere can't match.
-  const row = dialog.getByRole('button', { name }).first();
-  const picked = await row
-    .click({ timeout: 5000 })
-    .then(() => true)
-    .catch(() => false);
-  if (!picked) {
-    const rows = await dialog
-      .getByRole('button')
-      .allInnerTexts()
-      .catch(() => [] as string[]);
-    // Drop the dialog's own controls; what's left are the selectable DS rows.
-    const candidates = rows
-      .map((label) => label.replace(/\s+/g, ' ').trim())
-      .filter((label) => label && !/^(select multiple|clear selection|done)$/i.test(label));
+  const rows = page.getByTestId('ds-dropdown-row');
+  await rows.nth(0).waitFor({ state: 'visible', timeout: 5000 });
+  const matches = await rows.evaluateAll((elements, requestedName) =>
+    elements
+      .map((element, index) => ({
+        index,
+        text: (element.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        selected: element.hasAttribute('data-selected'),
+        matchesName: Array.from(element.querySelectorAll('*')).some(
+          (child) => child.textContent?.trim() === requestedName
+        )
+      }))
+      .filter((row) => row.matchesName),
+    name.trim()
+  );
+  if (matches.length !== 1) {
+    const candidates = await rows.allInnerTexts().catch(() => [] as string[]);
     throw new Error(
       `Design system "${name}" not found in the picker. Available: ` +
         `${candidates.length ? candidates.map((label) => `"${label}"`).join(', ') : '(none listed)'}.`
     );
   }
-
-  // Multi-select dialog: commit + close so the composer is interactable next.
-  // Scoped to the dialog (like the row) so a stray "Done" elsewhere can't win.
-  await dialog
-    .getByRole('button', { name: /^done$/i })
-    .first()
-    .click({ timeout: 5000 })
-    .catch(() => undefined);
+  const match = matches[0]!;
+  const row = rows.nth(match.index);
+  if (!match.selected) await row.click({ timeout: 5000 });
+  const selectedAfterClick = await row.getAttribute('data-selected');
+  if (selectedAfterClick === null) {
+    throw new Error(`Design system "${name}" did not become selected after clicking its picker row.`);
+  }
+  await page.keyboard.press('Escape');
 }
 
 interface CreatedCanvasRecord {
@@ -653,7 +660,7 @@ const count_designs: ActionDef<Record<string, never>> = {
   writes_files: false,
   requires_confirmation: false,
   run: async (context) => {
-    const entries = await readSidebar(context);
+    const entries = requireDiscoveredDesigns(await readSidebar(context));
     return { count: entries.length };
   }
 };
@@ -755,10 +762,11 @@ const create_canvas: ActionDef<{ instruction: string; design_system?: string }> 
 
     // Snapshot existing canvas URLs BEFORE creating, so we can confirm the URL we
     // end on is genuinely new (not an accidental edit of an existing canvas).
-    const beforeUrls = new Set((await readSidebar(context)).map((entry) => entry.url));
+    const beforeUrls = new Set(requireDiscoveredDesigns(await readSidebar(context)).map((entry) => entry.url));
 
     await startNewCanvas(context);
     if (design_system) await selectDesignSystem(context, design_system);
+    await requireFreshCanvasComposer(context);
 
     const generationStatus = await sendCanvasChatInstruction(context, instruction);
 
